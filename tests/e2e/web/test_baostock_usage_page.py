@@ -35,6 +35,8 @@ def test_datasource_page_hides_usage_when_normal_and_shows_when_throttled():
         page = session.client.get("/system/datasource/", follow_redirects=False)
 
         assert page.status_code == 200
+        assert "同一公网 IP" in page.text and "一个实例" in page.text
+        assert "更换配置目录" in page.text
         assert "本地观测" not in page.text
         assert "BaoStock 限流诊断" not in page.text
         assert str(session.app_config_dir) not in page.text

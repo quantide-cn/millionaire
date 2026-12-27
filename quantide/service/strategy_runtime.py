@@ -444,7 +444,6 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             if spec is not None:
                 spec["status"] = "stopped"
                 self._save_specs()
-        self._data_missing_alarms.discard(f"strategy_data:{runtime_id}")
         try:
             from quantide.service.strategy_tasks import strategy_task_manager
 

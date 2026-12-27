@@ -97,16 +97,18 @@ def _build_risk_event_rows(events: list[dict[str, Any]]) -> list[Any]:
     """构建风险事件表格行。"""
     rows: list[Any] = []
     for event in events:
+        resolution = event.get("resolution")
+        severity = "info" if resolution else str(event.get("severity") or "info")
         rows.append(
             Tr(
                 Td(
-                    _risk_severity_chip(str(event.get("severity") or "info")),
+                    _risk_severity_chip(severity),
                     cls="px-4 py-3 align-top",
                 ),
                 Td(
                     Div(
                         Div(
-                            str(event.get("title") or "风险事件"),
+                            str(resolution or event.get("title") or "风险事件"),
                             cls="text-sm font-medium text-gray-900",
                         ),
                         Div(str(event.get("message") or ""), cls="text-sm text-gray-600 mt-1"),

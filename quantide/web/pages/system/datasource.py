@@ -160,6 +160,11 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
 def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) -> Div:
     """Keep the diagnostic in the card, with separate recovery and settings forms."""
     return Div(
+        P(
+            "同一公网 IP 下只允许一个实例使用 BaoStock，请固定使用同一配置目录。"
+            "重新安装或更换配置目录不会重置供应商的用量和访问限制。",
+            cls="text-sm text-gray-600 mb-3",
+        ),
         _baostock_recovery(viewer_is_admin),
         _build_config_form(config, viewer_is_admin=viewer_is_admin),
         cls="mb-6",

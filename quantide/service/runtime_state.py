@@ -23,6 +23,7 @@ from quantide.core.intervals import normalize_interval
 from quantide.service.backtest_params import resolve_fee_config
 from quantide.service.data_gaps import ADJUSTMENT_GAP_EVENT_TARGET
 from quantide.service.runtime_models import StrategyRuntime
+from quantide.service.strategy_data_alarms import restore_data_alarms
 
 if TYPE_CHECKING:
     from quantide.service.registry import BrokerRegistry
@@ -337,6 +338,7 @@ class RuntimeStatePersistence:
             self._risk_events = [
                 item for item in (payload.get("risk_events") or []) if isinstance(item, dict)
             ]
+            self._data_missing_alarms = restore_data_alarms(self._risk_events)
         except Exception as exc:
             raise RuntimeError(f"运行状态损坏，已阻止自动恢复；请检查并恢复 {file_path}") from exc
 
@@ -511,7 +513,6 @@ class RuntimeStatePersistence:
         runtime.status = "blocked"
         runtime.error = reason
         runtime.updated_at = datetime.datetime.now()
-        getattr(self, "_data_missing_alarms", set()).discard(f"strategy_data:{runtime.runtime_id}")
         try:
             from quantide.service.strategy_tasks import strategy_task_manager
 
@@ -519,29 +520,26 @@ class RuntimeStatePersistence:
         except Exception:
             pass
 
-    def _sync_strategy_data_alarm(self, runtime: StrategyRuntime, missing: bool) -> None:
-        """策略行情缺失/恢复时写系统风险事件（避免静默跳过选股）。"""
+    def _sync_strategy_data_alarm(
+        self, runtime: StrategyRuntime, missing: bool, *, reason: str = "行情数据覆盖不足"
+    ) -> None:
+        """Record each outage once until a trading session confirms recovery."""
         target = f"strategy_data:{runtime.runtime_id}"
-        if missing and target not in self._data_missing_alarms:
-            self._data_missing_alarms.add(target)
+        name = runtime.strategy_name or runtime.runtime_id
+        with self._lock:
+            if missing == (target in self._data_missing_alarms):
+                return
             self.record_system_event(
-                title="策略行情缺失",
-                message=(
-                    f"{runtime.strategy_name or runtime.runtime_id} 今日行情/覆盖不足，已跳过选股。"
-                ),
-                severity="critical",
-                blocked=True,
+                title="策略行情缺失" if missing else "策略行情恢复",
+                message=f"{name} {reason}。" if missing else f"{name} 行情已恢复。",
+                severity="critical" if missing else "info",
+                blocked=missing,
                 target_id=target,
             )
-        elif not missing and target in self._data_missing_alarms:
-            self._data_missing_alarms.discard(target)
-            self.record_system_event(
-                title="策略行情恢复",
-                message=f"{runtime.strategy_name or runtime.runtime_id} 行情已恢复。",
-                severity="info",
-                blocked=False,
-                target_id=target,
-            )
+            if missing:
+                self._data_missing_alarms.add(target)
+            else:
+                self._data_missing_alarms.discard(target)
 
     def _record_risk_event(
         self,

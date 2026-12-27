@@ -21,6 +21,7 @@ from quantide.service.paper_universe import prepare_paper_universe
 from quantide.service.runtime_quotes import RuntimeQuotes
 from quantide.service.shadow_support import fill_payload
 from quantide.service.strategy_close_window import CloseSubmitWindowMissed, CloseWindowBroker
+from quantide.service.strategy_data_alarms import known_market_closure
 from quantide.service.strategy_execution import execution_plan, fill_timing  # noqa: F401
 from quantide.service.strategy_signals import (
     ACTUAL,
@@ -144,8 +145,12 @@ class StrategySession:
     def _factors_ready(self, now: datetime.datetime) -> bool:
         if self.quotes.factors_ready():
             return True
-        if datetime.time(9, 25) <= now.time() <= datetime.time(15):
-            self.manager._sync_strategy_data_alarm(self.runtime, True)
+        if datetime.time(9, 25) <= now.time() <= datetime.time(15) and not known_market_closure(
+            now.date()
+        ):
+            self.manager._sync_strategy_data_alarm(
+                self.runtime, True, reason="持仓或标的复权因子尚未就绪"
+            )
         return False
 
     async def _dispatch_tick(self, now: datetime.datetime) -> bool:
@@ -156,8 +161,8 @@ class StrategySession:
         elif self.interval.lower() == "1d" and self.timing in _CLOSE_TIMINGS:
             if not self.quotes.live_quotes_fresh(now):
                 alarm = getattr(self.manager, "_sync_strategy_data_alarm", None)
-                if callable(alarm):
-                    alarm(self.runtime, True)
+                if callable(alarm) and not known_market_closure(now.date()):
+                    alarm(self.runtime, True, reason="实时行情缺失或已过期")
                 return False
             await self._daily_close_window_signal(now)
         elif self.queued:
@@ -178,7 +183,7 @@ class StrategySession:
 
     def _record_data_alarm(self, now: datetime.datetime) -> None:
         window = getattr(self.strategy, "_in_decision_window", None)
-        if window is None or window(now):
+        if (window is None or window(now)) and not known_market_closure(now.date()):
             self.manager._sync_strategy_data_alarm(
                 self.runtime, bool(getattr(self.strategy, "_data_missing", False))
             )

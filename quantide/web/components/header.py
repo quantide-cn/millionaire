@@ -181,7 +181,7 @@ def _build_recent_alert_items(recent_risk_events: list[dict[str, Any]]) -> list[
 
     items: list[Any] = []
     for event in recent_risk_events:
-        title = str(event.get("title") or "风险事件")
+        title = str(event.get("resolution") or event.get("title") or "风险事件")
         message = str(event.get("message") or "")
         created_at = str(event.get("created_at") or "-")
         items.append(
