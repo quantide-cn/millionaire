@@ -149,9 +149,12 @@ class BaostockMinuteFetcher:
     def _handle_error(self, message: str) -> None:
         if self._is_blocking(message):
             if "10001011" in message or "黑名单" in message:
-                self._budget.freeze(blacklisted=True)
+                code = message.partition(":")[0]
+                code = code if len(code) == 8 and code.isdecimal() else ""
+                self._budget.freeze(blacklisted=True, vendor_code=code)
+                detail = f"（{code}）" if code else ""
                 raise BaostockThrottledError(
-                    "BaoStock 黑名单冻结（10001011），自动访问已暂停，请联系供应商解封"
+                    f"BaoStock 黑名单冻结{detail}，自动访问已暂停，请联系供应商解封"
                 )
             until = self._budget.freeze()
             raise BaostockThrottledError(f"BaoStock 黑名单冻结/冷却期至 {until}: {message}")

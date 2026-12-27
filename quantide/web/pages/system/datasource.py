@@ -158,6 +158,15 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
 
 
 def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) -> Div:
+    """Keep the diagnostic in the card, with separate recovery and settings forms."""
+    return Div(
+        _baostock_recovery(viewer_is_admin),
+        _build_config_form(config, viewer_is_admin=viewer_is_admin),
+        cls="mb-6",
+    )
+
+
+def _build_config_form(config: dict[str, Any], *, viewer_is_admin: bool) -> Any:
     """构建配置信息卡片（绝不在 HTML 表单中回传明文 Token）。"""
     epoch = config.get("epoch")
     mode = config.get("minute30_mode") or "all_shsz"
@@ -331,9 +340,8 @@ def _render_page(
             cls="mb-6",
         ),
         *flashes,
-        _baostock_recovery(viewer_is_admin),
         _workshop_switchable_card(),
-        Div(_build_config_card(config, viewer_is_admin=viewer_is_admin), cls="mb-6"),
+        _build_config_card(config, viewer_is_admin=viewer_is_admin),
         provider_secrets_card(req, viewer_is_admin=viewer_is_admin),
         Div(provider_panel(listing), cls="mb-6", data_provider_section="1"),
         cls="max-w-4xl mx-auto p-4 md:p-8",

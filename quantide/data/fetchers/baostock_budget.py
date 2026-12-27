@@ -119,11 +119,13 @@ class BaostockBudget:
             state.pop("blocked_until", None)
             write_json(self.path, state)
 
-    def freeze(self, *, blacklisted: bool = False) -> str:
+    def freeze(self, *, blacklisted: bool = False, vendor_code: str = "") -> str:
         with self._locked():
             state = self._load()
             if blacklisted:
                 state["blacklist_id"] = uuid.uuid4().hex
+                state["last_ban_code"] = vendor_code
+                state["last_ban_at"] = market_now().isoformat()
             state["freezes"] = state.get("freezes", 0) + 1
             state["blocked_until"] = (
                 market_now() + datetime.timedelta(hours=6 * state["freezes"], minutes=5)

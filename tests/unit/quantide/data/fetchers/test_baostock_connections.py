@@ -298,3 +298,15 @@ def test_logout_ban_keeps_verification_locked(vendor, monkeypatch):
     with pytest.raises(source.BaostockThrottledError, match="暂停"):
         fetcher.fetch_minute_bars(SZ, DAY, DAY)
     assert len(vendor.opens) == 1
+
+
+@pytest.mark.parametrize("code", ["10001011", "10001234", ""])
+def test_ban_records_only_a_returned_numeric_code(vendor, monkeypatch, code):
+    monkeypatch.setattr(bs, "login", lambda: _response(code, "黑名单用户，请与管理员联系"))
+    fetcher = source.BaostockMinuteFetcher()
+    with pytest.raises(source.BaostockThrottledError, match="黑名单") as caught:
+        fetcher.fetch_minute_bars(SH, DAY, DAY)
+    state = fetcher._budget.status()
+    assert state["last_ban_code"] == code
+    assert state["last_ban_at"] == vendor.clock.now.isoformat()
+    assert ("10001011" in str(caught.value)) == (code == "10001011")
