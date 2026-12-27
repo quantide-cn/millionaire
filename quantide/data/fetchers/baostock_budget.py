@@ -11,6 +11,7 @@ from filelock import FileLock
 
 from quantide.core.atomic_files import write_json
 from quantide.core.market_time import market_now
+from quantide.data.fetchers.budget import DataSourceErrorKind, SourceSyncError
 
 # Local safety margins, not BaoStock-published per-second limits.
 DAILY_CAP = 45_000
@@ -18,8 +19,19 @@ QUERY_INTERVAL = 0.25
 RECONNECT_DELAY = 2.0
 
 
-class BaostockThrottledError(RuntimeError):
-    """A request cannot proceed within the source quota or freeze policy."""
+class BaostockThrottledError(SourceSyncError):
+    """Stop a batch with a structured failure, without exposing raw provider messages."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: DataSourceErrorKind = DataSourceErrorKind.RATE_LIMITED,
+        vendor_code: str = "",
+    ) -> None:
+        # SQLite sync tasks persist only str(exc). Keep a stable classification on reload.
+        super().__init__(f"[BaoStock:{kind.value}] {message}", kind=kind)
+        self.vendor_code = vendor_code
 
 
 def blacklist_id(state: dict[str, Any]) -> str:
@@ -68,7 +80,7 @@ class BaostockBudget:
             raise BaostockThrottledError("BaoStock 黑名单保护已暂停自动访问，请在数据源页确认解封")
         until = state.get("blocked_until")
         if not probe and until and market_now() < datetime.datetime.fromisoformat(until):
-            raise BaostockThrottledError(f"BaoStock 黑名单冻结/冷却期至 {until}")
+            raise BaostockThrottledError(f"BaoStock 限流冷却期至 {until}")
         if state.get("used", 0) >= self.limit:
             raise BaostockThrottledError(f"BaoStock 今日请求预算已用尽（上限 {self.limit}）")
         # Charge both login and logout up front, even if the connection fails.

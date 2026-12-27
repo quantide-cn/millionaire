@@ -162,7 +162,7 @@ _QUOTA_WORDS = (
     "次数已用完",
 )
 _RATE_WORDS = (
-    "baostock 黑名单",
+    "baostock 黑名单",  # Legacy task records predate the structured source prefix.
     "频率",
     "频次",
     "限流",
@@ -284,6 +284,8 @@ def _text_kind(text: str) -> DataSourceErrorKind | None:
 
 def classify_source_error(error: BaseException | str) -> DataSourceErrorKind:
     """Classify without turning unrelated failures into quota exhaustion."""
+    if isinstance(error, (SourceSyncError, SourceErrorMessage)):
+        return error.kind
     if isinstance(error, (TimeoutError, ConnectionError)):
         return DataSourceErrorKind.TRANSIENT
     if isinstance(error, BaseException):
@@ -291,6 +293,13 @@ def classify_source_error(error: BaseException | str) -> DataSourceErrorKind:
         if kind is not None:
             return kind
     text = str(error).casefold()
+    # Recover the stable kind persisted by BaostockThrottledError, before generic
+    # text rules can misread a numeric vendor code containing e.g. "429".
+    if text.startswith("[baostock:"):
+        kind_name, sep, _ = text.removeprefix("[baostock:").partition("] ")
+        if sep and kind_name in DataSourceErrorKind:
+            return DataSourceErrorKind(kind_name)
+        return DataSourceErrorKind.UNKNOWN
     return _text_kind(text) or DataSourceErrorKind.UNKNOWN
 
 

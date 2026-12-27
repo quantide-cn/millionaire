@@ -12,7 +12,7 @@ from loguru import logger
 from quantide.core.bar_schema import OHLCV_COLUMNS
 from quantide.core.ports.data_fetcher import ErrorRecord
 from quantide.data.baostock_factors import baostock_events
-from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
+from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher, response_code
 from quantide.data.fetchers.baostock_session import baostock_batch
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
 
@@ -80,8 +80,8 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
         with self._session():
             self._consume()
             result = bs.query_trade_dates(start_date=epoch.isoformat(), end_date=end.isoformat())
-            if result.error_code != "0":
-                self._handle_error(f"{result.error_code}: {result.error_msg}")
+            if (status := response_code(result, "calendar")) != "0":
+                self._handle_error(status)
             rows = self._read_rows(result)
         if not rows:
             return pd.DataFrame()
@@ -99,8 +99,8 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
         with self._session():
             self._consume()
             result = bs.query_stock_basic()
-            if result.error_code != "0":
-                self._handle_error(f"{result.error_code}: {result.error_msg}")
+            if (status := response_code(result, "securities")) != "0":
+                self._handle_error(status)
             rows = self._read_rows(result)
         if not rows:
             return None
@@ -132,8 +132,8 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
                 with self._session():
                     self._consume()
                     result = query(day.isoformat())
-                    if result.error_code != "0":
-                        self._handle_error(f"{result.error_code}: {result.error_msg}")
+                    if (status := response_code(result, "daily")) != "0":
+                        self._handle_error(status)
                     rows = self._read_rows(result)
                 if not rows:
                     logger.warning("{} returned no rows for {}", label, day)

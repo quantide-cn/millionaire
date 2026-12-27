@@ -4,6 +4,7 @@ from typing import Any
 
 from quantide.data.models.sync_task import DataSyncTask
 from quantide.data.sqlite import db
+from quantide.service.baostock_usage import read_local_usage
 
 
 def latest_minute_task(*, one_off: bool = False) -> dict[str, Any] | None:
@@ -29,9 +30,9 @@ def minute_running() -> bool:
 def minute_result(task: dict[str, Any]) -> str:
     """Show a safe cause for a download failure without rendering vendor text."""
     error = str(task.get("error") or "")
-    if "10001011" in error or "黑名单保护" in error or "黑名单用户" in error:
+    if "BaoStock" in error and read_local_usage().blacklist_id:
         return "BaoStock 已暂停访问。请联系官方解封，再到数据源页验证连接。"
-    if "BaoStock 黑名单" in error:
+    if "BaoStock 黑名单冻结/冷却期至" in error or "限流冷却期至" in error:
         return "BaoStock 已限制访问，冷却期间暂停请求。请联系数据源管理员。"
     if "BaoStock 登录失败" in error and "网络" in error:
         return "BaoStock 网络连接失败，已保存的数据会保留，下次行情维护时自动重试。"

@@ -220,6 +220,7 @@ def fetch_baostock_minute(
     """Use the same socket, pacing and quota as background downloads."""
     from quantide.core.market_time import market_today
     from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher, BaostockThrottledError
+    from quantide.data.fetchers.budget import DataSourceErrorKind
 
     source = fetcher or BaostockMinuteFetcher()
     try:
@@ -229,11 +230,13 @@ def fetch_baostock_minute(
             dt.date.fromisoformat(request.end) if request.end else market_today(),
         )
     except BaostockThrottledError as exc:
-        if any(marker in str(exc) for marker in ("黑名单", "预算", "频率")):
-            raise RateLimitedError(str(exc)) from exc
-        if "网络" in str(exc):
-            raise NetworkError(str(exc)) from exc
-        raise classify_vendor_error(exc) from exc
+        exception = {
+            DataSourceErrorKind.RATE_LIMITED: RateLimitedError,
+            DataSourceErrorKind.TRANSIENT: NetworkError,
+            DataSourceErrorKind.AUTH_ERROR: InvalidCredentialError,
+            DataSourceErrorKind.PERMISSION_DENIED: NoPermissionError,
+        }.get(exc.kind, SchemaMismatchError)
+        raise exception(str(exc)) from exc
     if rows.empty:
         raise EmptyResponseError("BaoStock 未返回 30 分钟数据")
     return pl.from_pandas(

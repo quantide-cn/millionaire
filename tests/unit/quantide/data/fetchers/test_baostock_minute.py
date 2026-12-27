@@ -36,11 +36,12 @@ def test_daily_budget_stops_requests():
         fetcher._check_budget()
 
 
-def test_blacklist_error_marks_freeze_window():
-    """命中限频关键词后标记 6 小时冻结。"""
+def test_login_limit_cools_down_without_blacklisting():
+    """登录数达到上限，进入本地冷却。"""
     fetcher = BaostockMinuteFetcher()
-    with pytest.raises(BaostockThrottledError, match="黑名单"):
-        fetcher._handle_error("抱歉，您访问接口(stk_mins)频率超限(1次/分钟)")
+    with pytest.raises(BaostockThrottledError, match="登录数量受限"):
+        fetcher._handle_error("10001005")
+    assert not fetcher._budget.status()["blacklist_id"]
     from quantide.core.market_time import market_now
     until = datetime.datetime.fromisoformat(fetcher._budget.status()["blocked_until"])
     delta = until - market_now()
@@ -55,7 +56,7 @@ def timedelta_hours(delta: datetime.timedelta) -> float:
 def test_blacklisted_fetcher_refuses_requests():
     """冻结期内直接拒绝。"""
     fetcher = BaostockMinuteFetcher()
-    fetcher._budget.freeze()
+    fetcher._budget.freeze(blacklisted=True)
     with pytest.raises(BaostockThrottledError, match="黑名单"):
         fetcher._check_budget()
 
@@ -64,7 +65,7 @@ def test_non_blocking_error_does_not_freeze():
     """普通错误不触发冻结。"""
     fetcher = BaostockMinuteFetcher()
     with pytest.raises(BaostockThrottledError, match="请求失败"):
-        fetcher._handle_error("网络连接失败")
+        fetcher._handle_error("10004006")
     assert fetcher._budget.status().get("blocked_until") is None
 
 

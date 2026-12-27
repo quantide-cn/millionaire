@@ -12,10 +12,11 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from importlib import import_module
-from typing import Any
+from typing import Any, NoReturn
 
 import pandas as pd
 from filelock import FileLock
+from loguru import logger
 
 from quantide.config.paths import get_app_config_dir
 from quantide.data.fetchers.baostock_budget import DAILY_CAP, BaostockBudget
@@ -26,6 +27,7 @@ from quantide.data.fetchers.baostock_session import (
     close_sdk_socket,
     user_socket_lock,
 )
+from quantide.data.fetchers.budget import SOURCE_ERROR_LABELS, DataSourceErrorKind
 from quantide.data.fetchers.capabilities import require_source_asset
 
 #: 单次请求的默认重试次数（网络抖动）
@@ -34,11 +36,44 @@ DEFAULT_RETRIES = 2
 _SOCKET_ERRORS = frozenset(str(code) for code in range(10002001, 10002009))
 #: 每日请求预算（硬上限 5 万，留 10% 余量）
 DEFAULT_DAILY_BUDGET = DAILY_CAP
-#: 识别为黑名单/限频的错误关键词
-BLOCKED_KEYWORDS = ("黑名单", "10001011", "限制", "频率超限", "冻结")
+# SDK baostock.common.contants: BSERR_BLACKLIST_USER and BSERR_LOGIN_COUNT_LIMIT.
+BLACKLIST_USER = "10001011"
+LOGIN_COUNT_LIMIT = "10001005"
 
 
 _SESSION_LOCK = threading.RLock()
+
+
+def response_code(result: object, operation: str) -> str:
+    """Audit SDK responses, including recovered retries. Never log arbitrary vendor text."""
+    code = str(getattr(result, "error_code", ""))
+    if code == "0":
+        return code
+    if len(code) != 8 or not code.isascii() or not code.isdecimal():
+        return ""
+    logger.warning("BaoStock operation={} error_code={}", operation, code)
+    return code
+
+
+def _failure_kind(code: str) -> DataSourceErrorKind:
+    # SDK information lookup, logout, response decoding and server failures.
+    # Only socket codes qualify for immediate retries.
+    if code in _SOCKET_ERRORS or code in {
+        "10001003",
+        "10001010",
+        "10004001",
+        "10004002",
+        "10005001",
+    }:
+        return DataSourceErrorKind.TRANSIENT
+    if code in {"10001001", "10001002", "10001007", "10001008", "10001009", "10001012"}:
+        return DataSourceErrorKind.AUTH_ERROR
+    if code == "10001006":
+        return DataSourceErrorKind.PERMISSION_DENIED
+    if code == "10001004" or "10004004" <= code <= "10004020":
+        return DataSourceErrorKind.INVALID_REQUEST
+    # Includes BSERR_UNKNOWN_ERR (10004003) and unrecognised responses.
+    return DataSourceErrorKind.UNKNOWN
 
 
 class BaostockMinuteFetcher:
@@ -78,30 +113,30 @@ class BaostockMinuteFetcher:
             self._budget.consume(login=True, probe=probe)
             try:
                 result = bs.login()
-                code = str(result.error_code)
+                code = response_code(result, "login")
             except OSError:
-                code = "10002001"
+                code = ""
             else:
                 if code == "0":
                     self._logged_in = True
                     return
-                message = f"{code}: {result.error_msg}"
-                if self._is_blocking(message):
-                    self._handle_error(message)
                 if code not in _SOCKET_ERRORS:
-                    raise BaostockThrottledError(f"BaoStock 登录失败: {result.error_msg}")
+                    self._handle_error(code)
             finally:
                 if not self._logged_in:
                     close_sdk_socket()
                     self._budget.disconnected()
             if attempt == retries:
                 raise BaostockThrottledError(
-                    f"BaoStock 登录失败: 网络连接错误（{code}），已重试 {attempt} 次"
+                    f"BaoStock 登录失败: 网络连接错误（{code or '无供应商错误码'}）"
+                    f"，已重试 {attempt} 次",
+                    kind=DataSourceErrorKind.TRANSIENT,
+                    vendor_code=code,
                 )
             time.sleep(2**attempt)
             self._check_budget()
 
-    def close(self) -> None:
+    def close(self, *, verifying: bool = False) -> None:
         """登出会话。"""
         with self._lock:
             if not self._logged_in:
@@ -110,11 +145,15 @@ class BaostockMinuteFetcher:
                 import baostock as bs
 
                 result = bs.logout()
-            except Exception:  # pragma: no cover - 登出失败忽略
-                pass
+            except Exception as exc:
+                if verifying:
+                    raise BaostockThrottledError(
+                        "BaoStock 登出未确认", kind=DataSourceErrorKind.TRANSIENT
+                    ) from exc
             else:
-                if str(getattr(result, "error_code", "")) == "10001011":
-                    self._handle_error("10001011")
+                code = response_code(result, "logout")
+                if code in {BLACKLIST_USER, LOGIN_COUNT_LIMIT} or (verifying and code != "0"):
+                    self._handle_error(code)
             finally:
                 self._logged_in = False
                 close_sdk_socket()
@@ -146,19 +185,25 @@ class BaostockMinuteFetcher:
     def _consume(self) -> None:
         self._budget.consume()
 
-    def _handle_error(self, message: str) -> None:
-        if self._is_blocking(message):
-            if "10001011" in message or "黑名单" in message:
-                code = message.partition(":")[0]
-                code = code if len(code) == 8 and code.isdecimal() else ""
-                self._budget.freeze(blacklisted=True, vendor_code=code)
-                detail = f"（{code}）" if code else ""
-                raise BaostockThrottledError(
-                    f"BaoStock 黑名单冻结{detail}，自动访问已暂停，请联系供应商解封"
-                )
+    def _handle_error(self, code: str) -> NoReturn:
+        """Use only the SDK error_code. Vendor prose is neither stable nor safe to log."""
+        if code == BLACKLIST_USER:
+            self._budget.freeze(blacklisted=True, vendor_code=code)
+            raise BaostockThrottledError(
+                f"BaoStock 黑名单冻结（{code}），自动访问已暂停，请联系供应商解封",
+                vendor_code=code,
+            )
+        if code == LOGIN_COUNT_LIMIT:
             until = self._budget.freeze()
-            raise BaostockThrottledError(f"BaoStock 黑名单冻结/冷却期至 {until}: {message}")
-        raise BaostockThrottledError(f"BaoStock 请求失败: {message}")
+            raise BaostockThrottledError(
+                f"BaoStock 登录数量受限（{code}），本机限流冷却期至 {until}", vendor_code=code
+            )
+        kind = _failure_kind(code)
+        raise BaostockThrottledError(
+            f"BaoStock 请求失败（{code or '缺少有效错误码'}）{SOURCE_ERROR_LABELS[kind]}",
+            kind=kind,
+            vendor_code=code,
+        )
 
     def _read_rows(self, result: Any) -> list[list[str]]:
         """Count pagination and never commit a partial result after a page error."""
@@ -176,8 +221,8 @@ class BaostockMinuteFetcher:
                     raise ConnectionError("BaoStock 翻页未收到响应")
                 break
             rows.append(result.get_row_data())
-        if str(result.error_code) != "0":
-            self._handle_error(f"{result.error_code}: {result.error_msg}")
+        if (status := response_code(result, "page")) != "0":
+            self._handle_error(status)
         return rows
 
     @contextmanager
@@ -199,7 +244,7 @@ class BaostockMinuteFetcher:
                 self._ensure_login(probe=probe)
                 yield
             finally:
-                self.close()
+                self.close(verifying=bool(probe))
             if probe:
                 self._budget.confirm_access()
 
@@ -225,11 +270,6 @@ class BaostockMinuteFetcher:
             return f"sh.{code}"
         return f"sz.{code}"
 
-    @staticmethod
-    def _is_blocking(message: str) -> bool:
-        """判断错误信息是否属于限频/黑名单。"""
-        return any(keyword in message for keyword in BLOCKED_KEYWORDS)
-
     def fetch_minute_bars(
         self,
         asset: str,
@@ -254,6 +294,7 @@ class BaostockMinuteFetcher:
 
         code = self._to_baostock_code(asset)
         for attempt in range(DEFAULT_RETRIES + 1):
+            socket_code = ""
             try:
                 with self._session():
                     self._consume()
@@ -265,17 +306,23 @@ class BaostockMinuteFetcher:
                         frequency=str(frequency),
                         adjustflag=str(adjust),
                     )
-                    if str(rs.error_code) in _SOCKET_ERRORS:
-                        raise ConnectionError(rs.error_msg)
-                    if str(rs.error_code) != "0":
-                        self._handle_error(f"{rs.error_code}: {rs.error_msg}")
+                    status = response_code(rs, "minute")
+                    if status in _SOCKET_ERRORS:
+                        socket_code = status
+                        raise ConnectionError(socket_code)
+                    if status != "0":
+                        self._handle_error(status)
                     rows = self._read_rows(rs)
                 if not rows:
                     return pd.DataFrame()
                 return self._normalize(pd.DataFrame(rows, columns=rs.fields), asset)
             except OSError as exc:
-                if attempt == DEFAULT_RETRIES or self._is_blocking(str(exc)):
-                    self._handle_error(str(exc))
+                if attempt == DEFAULT_RETRIES:
+                    raise BaostockThrottledError(
+                        f"BaoStock 分钟线网络连接失败（{socket_code or '无供应商错误码'}）",
+                        kind=DataSourceErrorKind.TRANSIENT,
+                        vendor_code=socket_code,
+                    ) from exc
                 time.sleep(2**attempt)
         raise BaostockThrottledError("BaoStock 分钟线重试失败")
 
@@ -303,8 +350,8 @@ class BaostockMinuteFetcher:
                 frequency="d",
                 adjustflag="3",
             )
-            if str(result.error_code) != "0":
-                self._handle_error(f"{result.error_code}: {result.error_msg}")
+            if (status := response_code(result, "trading_status")) != "0":
+                self._handle_error(status)
             rows = self._read_rows(result)
             frame = pd.DataFrame(rows, columns=result.fields)
             if frame.empty:

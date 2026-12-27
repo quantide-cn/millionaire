@@ -113,11 +113,12 @@ def test_admin_verifies_confirmed_ban_once_without_downloading(monkeypatch):
     from unittest.mock import Mock
 
     import baostock
+
     from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
 
     login = Mock(return_value=SimpleNamespace(error_code="0", error_msg=""))
     monkeypatch.setattr(baostock, "login", login)
-    monkeypatch.setattr(baostock, "logout", lambda: None)
+    monkeypatch.setattr(baostock, "logout", lambda: SimpleNamespace(error_code="0"))
     with system_settings_e2e_session() as session:
         store = BaostockMinuteFetcher()._budget
         store.freeze(blacklisted=True)

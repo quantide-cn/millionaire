@@ -32,7 +32,7 @@ def test_persistent_freeze_increases_and_includes_cooldown(tmp_path, monkeypatch
     assert BaostockBudget(path, 100).freeze() == "2026-01-01T18:05:00"
     now = datetime.datetime(2026, 1, 2, 12)
     assert BaostockBudget(path, 100).freeze() == "2026-01-03T00:05:00"
-    with pytest.raises(BaostockThrottledError, match="黑名单"):
+    with pytest.raises(BaostockThrottledError, match="冷却期"):
         BaostockBudget(path, 100).check()
 
 

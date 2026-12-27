@@ -161,9 +161,9 @@ def test_daily_bars_errors_are_separated_and_blacklist_freezes(
     monkeypatch.setattr(
         fake_baostock,
         "query_daily_history_k_AStock",
-        lambda **_kwargs: _Result(DAILY_FIELDS, [], error="频率超限"),
+        lambda **_kwargs: SimpleNamespace(error_code="10001011", error_msg=""),
     )
-    with pytest.raises(BaostockThrottledError, match="黑名单|频率|冻结"):
+    with pytest.raises(BaostockThrottledError, match="10001011"):
         BaostockDailyFetcher().fetch_bars(day)
     state = BaostockDailyFetcher()._budget.status()
     assert state["freezes"] == 1
