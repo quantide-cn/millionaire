@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import datetime
-from types import SimpleNamespace
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from quantide.service.init_wizard import init_wizard
-from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
+from quantide.web.pages import wizard_state
+from tests.e2e.support.init_wizard_session import EXPECTED_CORE_STAGES, init_wizard_e2e_session
 
 
 def _next_step(client, step: int, current_step: int, **form_data):
@@ -139,7 +140,7 @@ def test_init_wizard_download_success_reports_completed_progress():
         ),
         patch(
             "quantide.service.data_sync.data_sync_service._run_stage",
-            side_effect=lambda stage, params, task_id=None: stages.append(stage),
+            side_effect=lambda stage, params, task_id: stages.append((task_id, stage)),
         ),
     ):
         _advance_to_runtime_step(session.client, session.market_home)
@@ -181,14 +182,10 @@ def test_init_wizard_download_success_reports_completed_progress():
         assert payload["completed"] is True
         assert payload["error"] is None
         assert payload["stage"] == "初始化数据下载完成"
-        from quantide.data.models.sync_task import SYNC_STAGES
-
-        expected_stages = list(SYNC_STAGES)
-        # Entering the runtime starts the independent low-priority maintenance
-        # task. Its mocked stage callback may append concurrently, so assert the
-        # initialization pipeline remains an ordered subsequence of the calls.
-        cursor = iter(stages)
-        assert all(any(stage == expected for stage in cursor) for expected in expected_stages)
+        # Concurrent maintenance must neither satisfy nor disrupt this assertion.
+        core_id = wizard_state._sync_status["current_task"]
+        assert core_id
+        assert [stage for task_id, stage in stages if task_id == core_id] == EXPECTED_CORE_STAGES
 
         state = init_wizard.get_state(force_refresh=True)
         assert state.init_completed is True

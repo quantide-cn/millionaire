@@ -10,9 +10,8 @@ import polars as pl
 import pytest
 
 from quantide.service.init_wizard import init_wizard
-from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
+from tests.e2e.support.init_wizard_session import EXPECTED_CORE_STAGES, init_wizard_e2e_session
 from tests.e2e.support.initialization_sources import complete_initialization_sources
-
 
 ASSETS_ROOT = Path(__file__).resolve().parents[2] / "assets"
 
@@ -126,8 +125,8 @@ def test_init_wizard_download_uses_fixture_backed_tushare_data() -> None:
 
         calendar_df = pl.read_parquet(calendar_path)
         stock_df = pl.read_parquet(stock_list_path)
-        actual_bars = pl.scan_parquet(str(daily_path / "**" / "*.parquet")).collect().sort(
-            ["date", "asset"]
+        actual_bars = (
+            pl.scan_parquet(str(daily_path / "**" / "*.parquet")).collect().sort(["date", "asset"])
         )
         expected_bars = pl.read_parquet(ASSETS_ROOT / "2024_bars_ext_cols.parquet").sort(
             ["date", "asset"]
@@ -150,15 +149,18 @@ def test_init_wizard_download_uses_fixture_backed_tushare_data() -> None:
 
         assert actual_slice.height == 98
         assert actual_slice.equals(expected_slice)
-        from quantide.data import get_index_bars_store, get_index_weight_store, get_minute_bars_store
+        from quantide.data import (
+            get_index_bars_store,
+            get_index_weight_store,
+            get_minute_bars_store,
+        )
         from quantide.data.models.daily_basic import daily_basic
-        from quantide.data.models.sync_task import SYNC_STAGES
         from quantide.service.data_sync import data_sync_service
         from quantide.web.pages import wizard_state
 
         task = data_sync_service.get_task(wizard_state._sync_status["current_task"])
         assert task.status == "done"
-        assert task.stage_list() == list(SYNC_STAGES)
+        assert task.stage_list() == EXPECTED_CORE_STAGES
         assert not daily_basic.data.is_empty()
         assert not get_index_bars_store().get(eager_mode=True).is_empty()
         assert get_index_weight_store().end is not None

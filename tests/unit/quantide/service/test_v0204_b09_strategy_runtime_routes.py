@@ -132,13 +132,14 @@ def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch, fail_imme
         detached = MagicMock()
         monkeypatch.setattr(strategy_task_manager, "detach", detached)
         monkeypatch.setattr(
-            manager, "_prepare_session", MagicMock(side_effect=ValueError("bad session"))
+            manager, "_prepare_session", MagicMock(side_effect=ValueError("策略会话启动失败"))
         )
         monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.target(*thread.args))
         runtime = manager.start_strategy_runtime("paper:p1:s1")
         assert runtime.status == "failed"
-        assert runtime.error == "bad session"
-        saved = json.loads(manager._state_file().read_text())["strategy_runtimes"][0]
+        assert runtime.error == "策略会话启动失败"
+        state = json.loads(manager._state_file().read_text(encoding="utf-8"))
+        saved = state["strategy_runtimes"][0]
         assert saved["status"] == "failed" and saved["error"] == runtime.error
         detached.assert_called_once_with(runtime.runtime_id)
         return

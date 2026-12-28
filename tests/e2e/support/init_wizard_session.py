@@ -19,6 +19,16 @@ from quantide.web.pages import wizard_state
 from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 from tests.init_access_support import AccessClient
 
+# The initial download must finish before a separate 30-minute backfill can run.
+EXPECTED_CORE_STAGES = [
+    "calendar",
+    "stock_list",
+    "daily_bars",
+    "daily_basic",
+    "index_bars",
+    "index_weight",
+]
+
 _SYNC_STATUS_TEMPLATE = {
     "is_running": False,
     "current_task": "",
