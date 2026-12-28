@@ -45,12 +45,14 @@ def test_accounts_list_skips_empty_sim_account_id():
     """
     fake_reg = MagicMock()
     fake_reg.list_by_kind = MagicMock(
-        side_effect=lambda kind: [
-            {"id": "", "name": "Empty", "kind": "sim"},
-            {"id": "s1", "name": "S1", "kind": "sim", "status": True},
-        ]
-        if kind.value == "sim"
-        else []
+        side_effect=lambda kind: (
+            [
+                {"id": "", "name": "Empty", "kind": "sim"},
+                {"id": "s1", "name": "S1", "kind": "sim", "status": True},
+            ]
+            if kind.value == "sim"
+            else []
+        )
     )
     fake_reg.get = MagicMock(return_value=None)
     req = _req_with_session(scope={"session": {}, "registry": fake_reg})
@@ -68,31 +70,20 @@ def test_accounts_list_skips_empty_sim_account_id():
 # ---------------------------------------------------------------------------
 
 
-def test_delete_sim_account_with_registry_and_db_error():
-    """[AC-NFR1101-01] delete_sim_account unregisters then swallows db error.
-
-    Covers:
-      - 465: reg.unregister(...) called when registry present
-      - 466: logger.info after unregister
-      - 471-472: except branch printing when db.delete_portfolio raises
-    """
+def test_delete_sim_account_with_registry_and_db_error(monkeypatch):
+    """An aborted database delete keeps the broker and the active account."""
     fake_reg = MagicMock()
     fake_db = MagicMock()
-    fake_db.delete_portfolio = MagicMock(side_effect=RuntimeError("db down"))
-    accounts_mod.db = fake_db
-
-    req = MagicMock()
-    req.scope = {"session": {}, "registry": fake_reg}
-
+    fake_db.get_portfolio.return_value = None
+    fake_db.delete_clean_sim_portfolio.side_effect = RuntimeError("db down")
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
+    session = {"active_account_kind": "sim", "active_account_id": "s1"}
+    req = _req_with_session(scope={"session": session, "registry": fake_reg})
     resp = delete_sim_account(req, account_id="s1")
-
-    # registry unregister invoked with correct kind + id
-    fake_reg.unregister.assert_called_once_with(BrokerKind.SIMULATION, "s1")
-    # db delete attempted
-    fake_db.delete_portfolio.assert_called_once_with("s1")
-    # redirect returned despite db error
-    assert resp.status_code == 303
-    assert resp.headers["location"] == "/system/accounts"
+    fake_db.delete_clean_sim_portfolio.assert_called_once_with("s1")
+    fake_reg.unregister.assert_not_called()
+    assert resp.status_code == 500
+    assert session["active_account_id"] == "s1"
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +91,7 @@ def test_delete_sim_account_with_registry_and_db_error():
 # ---------------------------------------------------------------------------
 
 
-def test_delete_sim_account_active_account_triggers_auto_select():
+def test_delete_sim_account_active_account_triggers_auto_select(monkeypatch):
     """[AC-NFR1101-01] Deleting the active sim account triggers auto-select (line 476).
 
     When active_kind == SIMULATION and active_id matches the deleted account,
@@ -108,7 +99,8 @@ def test_delete_sim_account_active_account_triggers_auto_select():
     """
     fake_reg = MagicMock()
     fake_db = MagicMock()
-    accounts_mod.db = fake_db
+    fake_db.get_portfolio.return_value = None
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
 
     session = {
         "active_account_kind": BrokerKind.SIMULATION.value,
@@ -161,7 +153,7 @@ def test_reset_sim_account_calls_broker_reset():
 
 
 @pytest.mark.asyncio
-async def test_create_sim_account_success_no_runtime():
+async def test_create_sim_account_success_no_runtime(monkeypatch):
     """[AC-NFR1101-01] create_sim_account success path with runtime=None.
 
     Covers the full happy-path when app.state.runtime is None:
@@ -177,7 +169,7 @@ async def test_create_sim_account_success_no_runtime():
     fake_reg.list_by_kind = MagicMock(return_value=[])
     fake_db = MagicMock()
     fake_db.get_portfolio = MagicMock(return_value=None)
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
 
     fake_broker = MagicMock()
 

@@ -84,11 +84,12 @@ def env(tmp_path, monkeypatch):
 
 
 def _write(directory: Path, name: str, body: str) -> None:
-    (directory / f"{name}.py").write_text(adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8")
+    (directory / f"{name}.py").write_text(
+        adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8"
+    )
 
 
 def _register(provider_id: str, status: str = "PASS", markets=("SH", "SZ")) -> None:
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     capabilities = all_caps(markets)
@@ -121,7 +122,6 @@ def _register_dataset(
     directory: Path, provider_id: str, dataset: str, interval: str | None = None
 ) -> None:
     """Register a PASS for a provider whose capability is not st_status."""
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     capabilities = fixture_caps(dataset, ("SH", "SZ"), interval)
@@ -154,7 +154,6 @@ def _register_markets(
     st_verified: bool = False,
 ) -> None:
     """Register a PASS matching the provider's declared markets exactly."""
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     capabilities = fixture_caps(dataset, markets, interval)
@@ -182,7 +181,6 @@ def _register_markets(
 def _register_current(
     directory: Path, provider_id: str, status="PASS", st_verified: bool = True
 ) -> None:
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     capabilities = all_caps(("SH", "SZ"))
@@ -297,9 +295,7 @@ def test_dataset_filter_limits_the_scope(env):
     _write(directory, "good_st", _GOOD)
     _register_current(directory, "good_st")
     enable_provider("good_st", dataset="st_status", market="SH")
-    plan = sync_provider(
-        "good_st", datasets=["limit_price"], directory=directory
-    )
+    plan = sync_provider("good_st", datasets=["limit_price"], directory=directory)
     assert plan.allowed == ()
 
 
@@ -337,7 +333,6 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
     no window reports the whole snapshot.  Neither path changes the other's
     semantics.
     """
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.registry import source_hash_for
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
@@ -374,9 +369,7 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
     seed_snapshot.write_parquet(snapshot_path)
 
     full = sync_provider("cal_st", directory=directory)
-    windowed = sync_provider(
-        "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
-    )
+    windowed = sync_provider("cal_st", start="2024-01-01", end="2024-06-30", directory=directory)
     assert full.results[0].rows_written > 0
     assert windowed.results[0].rows_written > 0
     assert full.results[0].rows_received > windowed.results[0].rows_received > 0
@@ -385,9 +378,7 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
     assert merged["date"].max() >= dt.date(2024, 1, 1)
     # The window is an upsert, so re-running it is stable.
     before_again = snapshot_path.read_bytes()
-    again = sync_provider(
-        "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
-    )
+    again = sync_provider("cal_st", start="2024-01-01", end="2024-06-30", directory=directory)
     assert again.results[0].rows_written > 0
     assert snapshot_path.read_bytes() == before_again
 
@@ -458,7 +449,9 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """,
     )
     from quantide.data.datasets.samples import read_sample
-    from tests.support.provider_fixture import adapt_provider_source, all_caps, write_dataset_parquet
+    from tests.support.provider_fixture import (
+        write_dataset_parquet,
+    )
 
     write_dataset_parquet(directory, "bars:30m", read_sample("bars:30m"))
     _register_dataset(directory, "minute_st", "bars:30m", "30m")
@@ -510,7 +503,6 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """,
     )
     _register(provider_id="multi_partial_st")
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     source_hash = _current_hash(directory, "multi_partial_st")
@@ -626,7 +618,10 @@ PROVIDER_PLUGIN = ProviderPlugin(
     ).with_columns(pl.col("date").cast(pl.Date)).write_parquet(target)
 
     plan = sync_provider(
-        "bars_st", datasets=["bars:1d"], start="2024-01-01", end="2024-12-31",
+        "bars_st",
+        datasets=["bars:1d"],
+        start="2024-01-01",
+        end="2024-12-31",
         directory=directory,
     )
     if not plan.results:
@@ -647,12 +642,22 @@ PROVIDER_PLUGIN = ProviderPlugin(
         "up_limit",
         "down_limit",
     ] or list(stored.columns) == [
-        "date", "asset", "open", "high", "low", "close", "volume", "amount",
-        "adjust", "is_st", "up_limit", "down_limit",
+        "date",
+        "asset",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "adjust",
+        "is_st",
+        "up_limit",
+        "down_limit",
     ]
-    row = stored.filter(
-        (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
-    ).row(0, named=True)
+    row = stored.filter((pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)).row(
+        0, named=True
+    )
     expected = sample.filter(
         (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
     ).row(0, named=True)
@@ -855,9 +860,7 @@ def test_daily_sync_splits_windows_and_releases_provider_cache(tmp_path, monkeyp
 
     class _Provider:
         provider = type("_Source", (), {"_cache": {"stale": [1, 2, 3]}})()
-        capabilities = (
-            DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
-        )
+        capabilities = (DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),)
 
     calls: list[tuple[dt.date | None, dt.date | None]] = []
 
@@ -882,6 +885,185 @@ def test_daily_sync_splits_windows_and_releases_provider_cache(tmp_path, monkeyp
     assert written[0]["rows_written"] == 3
     assert failed == []
     assert _Provider.provider._cache == {}
+
+
+def test_provider_sync_ranges_handles_historical_upgrade_retry_and_append_only():
+    import datetime as dt
+
+    from quantide.service.provider_sync import (
+        contiguous_date_ranges,
+        is_append_only_daily_sync,
+        provider_sync_ranges,
+    )
+
+    clamped_to = dt.date(2026, 1, 1)
+
+    assert contiguous_date_ranges(
+        [dt.date(2025, 2, 12), dt.date(2025, 2, 5), dt.date(2025, 2, 6), dt.date(2025, 2, 5)]
+    ) == [
+        (dt.date(2025, 2, 5), dt.date(2025, 2, 6)),
+        (dt.date(2025, 2, 12), dt.date(2025, 2, 12)),
+    ]
+
+    # Historical maintenance does not clamp against the local tail.
+    assert is_append_only_daily_sync(origin="", provider_id="", has_refetch_dates=False) is False
+    assert provider_sync_ranges(
+        "bars:1d",
+        start_date=dt.date(2025, 2, 3),
+        end_date=dt.date(2025, 2, 28),
+        selected_stages=("calendar", "stock_list", "daily_bars"),
+        append_only=False,
+        next_daily_start=lambda _start: clamped_to,
+    ) == [(dt.date(2025, 2, 3), dt.date(2025, 2, 28))]
+
+    # Daily-only upgrade / gap retry requests only its explicit refetch spans.
+    assert provider_sync_ranges(
+        "bars:1d",
+        start_date=dt.date(2025, 2, 5),
+        end_date=dt.date(2025, 2, 12),
+        daily_refetch_dates=[dt.date(2025, 2, 5), dt.date(2025, 2, 6), dt.date(2025, 2, 12)],
+        selected_stages=("daily_bars",),
+        append_only=False,
+        next_daily_start=lambda _start: clamped_to,
+    ) == [
+        (dt.date(2025, 2, 5), dt.date(2025, 2, 6)),
+        (dt.date(2025, 2, 12), dt.date(2025, 2, 12)),
+    ]
+
+    # Switch/append tasks clamp after the local tail and return [] when already covered.
+    assert (
+        is_append_only_daily_sync(
+            origin="provider_switch:sw1", provider_id="ext", has_refetch_dates=False
+        )
+        is True
+    )
+    assert (
+        provider_sync_ranges(
+            "bars:1d",
+            start_date=dt.date(2025, 12, 1),
+            end_date=dt.date(2025, 12, 31),
+            selected_stages=("calendar", "stock_list", "daily_bars"),
+            append_only=True,
+            next_daily_start=lambda _start: clamped_to,
+        )
+        == []
+    )
+    assert provider_sync_ranges(
+        "bars:1d",
+        start_date=dt.date(2025, 12, 1),
+        end_date=dt.date(2026, 1, 5),
+        selected_stages=("calendar", "stock_list", "daily_bars"),
+        append_only=True,
+        next_daily_start=lambda _start: clamped_to,
+    ) == [(dt.date(2026, 1, 1), dt.date(2026, 1, 5))]
+
+
+def test_sync_provider_historical_window_requests_exact_bounds_with_later_local_data(env):
+    """Direct provider_sync writes historical dates without clamping against newer partitions."""
+    import datetime as dt
+    import json
+
+    from quantide.data.datasets.store import read_daily_bars, write_daily_bars
+
+    directory, market = env
+    sample = read_sample("bars:1d")
+    write_dataset_parquet(directory, "bars:1d", sample)
+    request_log = directory / "requests.jsonl"
+    _write(
+        directory,
+        "hist_bars",
+        f"""
+import json
+import pathlib
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+_LOG = pathlib.Path({str(request_log)!r})
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    with _LOG.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({{
+                "dataset": request.dataset,
+                "start": request.start,
+                "end": request.end,
+                "markets": list(request.markets),
+            }}) + "\\n"
+        )
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="hist_bars",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+    ),
+    read=read,
+)
+""",
+    )
+    _register_markets(directory, "hist_bars", "bars:1d", ("SH",), "1d")
+    enable_provider("hist_bars", dataset="bars:1d", market="SH", interval="1d")
+
+    # Seed a much later partition so local latest date is well past the historical target.
+    later_day = dt.date(2025, 12, 31)
+    write_daily_bars(
+        pl.DataFrame(
+            [
+                {
+                    "date": later_day,
+                    "asset": "600519.SH",
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.5,
+                    "volume": 1000.0,
+                    "amount": 100500.0,
+                    "adjust": 2.0,
+                    "is_st": False,
+                    "up_limit": 110.0,
+                    "down_limit": 90.0,
+                }
+            ]
+        ),
+        market,
+    )
+
+    target_day = dt.date(2024, 5, 6)
+    plan = sync_provider(
+        "hist_bars",
+        datasets=["bars:1d"],
+        start=target_day.isoformat(),
+        end=target_day.isoformat(),
+        directory=directory,
+    )
+    assert plan.failed_slices == ()
+    assert plan.results and plan.results[0].rows_written > 0
+
+    logged = [
+        json.loads(line)
+        for line in request_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    bars_reqs = [item for item in logged if item["dataset"] == "bars:1d"]
+    assert bars_reqs == [
+        {
+            "dataset": "bars:1d",
+            "start": target_day.isoformat(),
+            "end": target_day.isoformat(),
+            "markets": ["SH"],
+        }
+    ]
+    stored = read_daily_bars(market)
+    assert not stored.filter(pl.col("date") == target_day).is_empty()
+    assert not stored.filter(pl.col("date") == later_day).is_empty()
 
 
 def fixture_caps(dataset: str, markets: tuple[str, ...], interval: str | None = None):

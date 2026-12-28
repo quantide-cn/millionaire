@@ -905,6 +905,14 @@ class SQLiteDB:
         """删除组合信息"""
         self["portfolios"].delete(portfolio_id)
 
+    def inspect_portfolio_history(self, portfolio_id: str) -> list[str]:
+        """检查组合是否存在受保护的持仓、委托、成交或历史记录。"""
+        return portfolio_ledger.inspect_portfolio_history(self.db.conn, portfolio_id)
+
+    def delete_clean_sim_portfolio(self, portfolio_id: str) -> None:
+        """原子删除无历史记录的空闲仿真组合。"""
+        portfolio_ledger.delete_clean_sim_portfolio(self.db.conn, portfolio_id)
+
     def delete_portfolio_cascade(self, portfolio_id: str) -> None:
         """级联删除组合及其所有关联数据。
 

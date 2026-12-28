@@ -246,8 +246,8 @@ def _interior_cutoffs(frame: pl.DataFrame, date_col: str, count: int = 3) -> tup
     return interior_cutoffs(frame[date_col].to_list(), count)
 
 
-def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
-    """Return a pipeline that warms the plugin module with the full baseline first."""
+def _warm_pipeline(plugin: FactorPlugin) -> Any:
+    """Warm each worker with its own input so baseline caches cannot mask leakage."""
     from quantide.factors.plugins import _plugin_budget, _plugin_outcome_value, _streamed_outcome
 
     def pipeline(data: pl.DataFrame) -> pl.DataFrame:
@@ -261,7 +261,7 @@ def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
                 bar_interval=plugin.bar_interval,
                 price_adjustment=plugin.price_adjustment,
             )
-            for item in (checked, data)
+            for item in (data, data)
         ]
         outcome = _streamed_outcome(
             Path(plugin.source_path), plugin.source_hash, payloads, timeout, memory_bytes
@@ -397,7 +397,7 @@ def _future_check(
                 "warm_branch": "unavailable",
             },
         )
-    warm_pipeline = _warm_pipeline(checked, plugin)
+    warm_pipeline = _warm_pipeline(plugin)
     for cutoff in cutoffs:
         cold_checks.append(
             future_invariance_check(

@@ -20,6 +20,7 @@ from quantide.web.pages.accounts import (
 def private_edition_account_cases(monkeypatch):
     monkeypatch.setattr(accounts_mod, "supports_live_trading", lambda: True)
 
+
 # ---------------------------------------------------------------------------
 # ConfirmDialogModal — pure render
 # ---------------------------------------------------------------------------
@@ -67,19 +68,25 @@ def test_auto_select_no_registry_returns_none():
     assert got is None
 
 
-def test_auto_select_sim_latest():
+def test_auto_select_sim_latest(monkeypatch):
     """When SIM accounts exist, select the latest."""
     fake_db = MagicMock()
     fake_db.get_portfolio = MagicMock(return_value=MagicMock(start="2024-01-01"))
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
 
     reg = MagicMock()
-    reg.list_by_kind = MagicMock(return_value=[
-        {"id": "sim1", "kind": BrokerKind.SIMULATION.value},
-        {"id": "sim2", "kind": BrokerKind.SIMULATION.value},
-    ])
+    reg.list_by_kind = MagicMock(
+        return_value=[
+            {"id": "sim1", "kind": BrokerKind.SIMULATION.value},
+            {"id": "sim2", "kind": BrokerKind.SIMULATION.value},
+        ]
+    )
     # Make first portfolio newer than second
-    fake_db.get_portfolio = MagicMock(side_effect=lambda aid: MagicMock(start="2024-01-01") if aid == "sim1" else MagicMock(start="2024-02-01"))
+    fake_db.get_portfolio = MagicMock(
+        side_effect=lambda aid: (
+            MagicMock(start="2024-01-01") if aid == "sim1" else MagicMock(start="2024-02-01")
+        )
+    )
 
     session = {}
     got = _auto_select_latest_account(reg, session)
@@ -87,14 +94,16 @@ def test_auto_select_sim_latest():
     assert session["active_account_id"] == "sim2"
 
 
-def test_auto_select_live_when_no_sim():
+def test_auto_select_live_when_no_sim(monkeypatch):
     """When no sim accounts exist, pick first live."""
     fake_db = MagicMock()
     fake_db.get_portfolio = MagicMock(return_value=None)
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
 
     reg = MagicMock()
-    reg.list_by_kind = MagicMock(side_effect=lambda kind: [] if kind == BrokerKind.SIMULATION else [{"id": "live1"}])
+    reg.list_by_kind = MagicMock(
+        side_effect=lambda kind: [] if kind == BrokerKind.SIMULATION else [{"id": "live1"}]
+    )
 
     session = {}
     got = _auto_select_latest_account(reg, session)
@@ -102,10 +111,10 @@ def test_auto_select_live_when_no_sim():
     assert session["active_account_id"] == "live1"
 
 
-def test_auto_select_no_accounts():
+def test_auto_select_no_accounts(monkeypatch):
     fake_db = MagicMock()
     fake_db.get_portfolio = MagicMock(return_value=None)
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
 
     reg = MagicMock()
     reg.list_by_kind = MagicMock(return_value=[])
@@ -135,9 +144,11 @@ def test_get_sim_accounts_list_no_accounts():
 
 def test_get_sim_accounts_list_with_accounts():
     reg = MagicMock()
-    reg.list_by_kind = MagicMock(return_value=[
-        {"id": "sim1", "name": "S1", "kind": BrokerKind.SIMULATION.value, "status": True},
-    ])
+    reg.list_by_kind = MagicMock(
+        return_value=[
+            {"id": "sim1", "name": "S1", "kind": BrokerKind.SIMULATION.value, "status": True},
+        ]
+    )
     fake_broker = MagicMock()
     fake_broker.principal = 100.0
     fake_broker.total_assets = 120.0
@@ -157,10 +168,12 @@ def test_get_sim_accounts_list_with_accounts_no_broker():
 
 def test_get_sim_accounts_list_skips_empty_id():
     reg = MagicMock()
-    reg.list_by_kind = MagicMock(return_value=[
-        {"id": "", "kind": "sim"},
-        {"id": "sim1", "kind": "sim", "name": "S1"},
-    ])
+    reg.list_by_kind = MagicMock(
+        return_value=[
+            {"id": "", "kind": "sim"},
+            {"id": "sim1", "kind": "sim", "name": "S1"},
+        ]
+    )
     reg.get = MagicMock(return_value=None)
     out = _get_sim_accounts_list(reg)
     assert out is not None

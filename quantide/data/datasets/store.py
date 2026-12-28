@@ -19,7 +19,7 @@ from typing import Any
 import polars as pl
 
 from quantide.config.paths import normalize_data_home
-from quantide.core.atomic_files import write_parquet
+from quantide.core.atomic_files import atomic_path, write_parquet
 from quantide.data.datasets.schema import (
     DAILY_STORAGE_SCHEMA,
     STATUS_NOT_APPLICABLE,
@@ -133,7 +133,7 @@ def read_daily_bars(home: str | Path | None = None) -> pl.DataFrame:
 
 def _rebase_partition(
     path: Path,
-    index: int,
+    root: Path,
     multipliers: dict[str, float],
     backup_root: Path | None,
     backups: dict[str, str],
@@ -145,8 +145,9 @@ def _rebase_partition(
     if not changed:
         return {}
     if backup_root is not None:
-        target = backup_root / f"{index:04d}-{path.name}"
-        target.write_bytes(path.read_bytes())
+        target = backup_root / path.relative_to(root)
+        with atomic_path(target) as temporary:
+            temporary.write_bytes(path.read_bytes())
         backups[str(path)] = str(target)
     write_parquet(updated.sort(["date", "asset"]), path)
     return changed
@@ -175,8 +176,8 @@ def rebase_daily_adjust(
     if backup_root is not None:
         backup_root.mkdir(parents=True, exist_ok=True)
     try:
-        for index, path in enumerate(files):
-            changed = _rebase_partition(path, index, multipliers, backup_root, backups)
+        for path in files:
+            changed = _rebase_partition(path, root, multipliers, backup_root, backups)
             for asset, count in changed.items():
                 counts[asset] = counts.get(asset, 0) + int(count)
     except Exception:
@@ -348,6 +349,14 @@ def write_minute_bars(frame: pl.DataFrame, home: str | Path | None = None) -> in
     return written
 
 
+def _calendar_days(frame: pl.DataFrame) -> pl.DataFrame:
+    days = _canonical_columns(frame, {"date": pl.Date, "is_open": pl.Boolean})
+    variants = days.unique()
+    if variants["date"].is_duplicated().any():
+        raise SyncError("日历在多个交易所的 is_open 冲突")
+    return variants
+
+
 def write_calendar(frame: pl.DataFrame, home: str | Path | None = None) -> int:
     """Merge a provider calendar into ``data/calendar.parquet``.
 
@@ -365,24 +374,11 @@ def write_calendar(frame: pl.DataFrame, home: str | Path | None = None) -> int:
     existing: pl.DataFrame | None = None
     if target.exists():
         existing = pl.read_parquet(target)
-    merged = incoming
+    # Validate each batch before upsert can collapse contradicting exchange rows.
+    merged = _calendar_days(incoming)
     if existing is not None and "date" in existing.columns:
-        if "exchange" in existing.columns:
-            existing = existing.select(
-                [name for name in ("date", "is_open") if name in existing.columns]
-            ).unique("date")
-        merged = _upsert(existing, incoming.select(["date", "is_open"]), ["date"])
-    merged = _canonical_columns(merged, {"date": pl.Date, "is_open": pl.Boolean})
-    merged = merged.with_columns(pl.col("is_open").cast(pl.Boolean)).sort("date")
-    if merged["date"].is_duplicated().any():
-        conflicts = (
-            merged.group_by("date")
-            .agg(pl.col("is_open").n_unique().alias("variants"))
-            .filter(pl.col("variants") > 1)
-        )
-        if not conflicts.is_empty():
-            raise SyncError("日历在多个交易所的 is_open 冲突")
-        merged = merged.unique("date", keep="first")
+        merged = _upsert(_calendar_days(existing), merged, ["date"])
+    merged = merged.sort("date")
     write_parquet(merged, target)
     return incoming.height
 

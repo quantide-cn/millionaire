@@ -13,18 +13,14 @@ Ordered steps (all recorded in the journal):
    overlap median so the old history is on the new provider's factor basis;
    only ``adjust`` changes;
 3. ``enable`` — register ownership for every declared slice of the provider;
-4. ``cancel_old_tasks`` — stop the currently running sync task only when it
-   overlaps the switched datasets and belongs to an older source;
-5. ``start_sync`` — create an append-only sync task carrying the provider id
-   and launch it in the background;
-6. ``verify`` — all declared keys must now be owned by the provider.
+4. create an append-only task, verify the new ownership and commit;
+5. launch the task only after commit. A busy sync runner defers the switch.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import shutil
-import tempfile
 import threading
 import time
 import uuid
@@ -43,6 +39,7 @@ from quantide.data.datasets.registry import (
 )
 from quantide.data.datasets.schema import DatasetId
 from quantide.data.datasets.store import (
+    daily_bars_root,
     rebase_daily_adjust,
     restore_daily_backups,
 )
@@ -55,7 +52,7 @@ ORIGIN_PREFIX = "provider_switch:"
 #: on every HTMX refresh while nothing changed.
 _PREVIEW_TTL_SECONDS = 10.0
 _PREVIEW_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_SWITCH_LOCK = threading.RLock()
+sync_admission_lock = threading.RLock()
 _CACHE_LOCK = threading.Lock()
 
 _STAGE_DATASETS: dict[str, tuple[DatasetId, ...]] = {
@@ -323,7 +320,6 @@ def _start_append_sync(
     *,
     start: str | dt.date | None,
     end: str | dt.date | None,
-    start_sync: bool,
 ) -> dict[str, Any]:
     from quantide.service.data_sync import data_sync_service
 
@@ -331,39 +327,29 @@ def _start_append_sync(
         capabilities, switch_id, provider_id, preview, start, end
     )
     task = data_sync_service.create_task(params)
-    # Never tear down an unrelated running sync; leave this append task
-    # pending for the jobs page instead of launching into the single runner.
-    launched = bool(start_sync) and not data_sync_service.is_running
-    if launched:
-        _launch_sync(task.task_id)
     return {
         "task_id": task.task_id,
         "start": start_day.isoformat(),
         "end": end_day.isoformat(),
         "stages": stages,
         "provider_id": provider_id,
-        "launched": launched,
+        "launched": False,
     }
 
 
 def _rollback(
-    record: dict[str, Any],
     *,
     registry_snapshot: tuple[Path, bytes | None] | None,
     backups: dict[str, str],
-    backup_dir: str | None,
 ) -> dict[str, Any]:
     restored: list[str] = []
-    try:
-        if backups:
-            restore_daily_backups(backups)
-            restored.append("factor_data")
-        if registry_snapshot is not None:
-            _restore_registry(*registry_snapshot)
-            restored.append("registry")
-    finally:
-        if backup_dir:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+    if backups:
+        if restore_daily_backups(backups) != len(backups):
+            raise ProviderSwitchError("复权备份不完整，请核对历史数据后再切换。")
+        restored.append("factor_data")
+    if registry_snapshot is not None:
+        _restore_registry(*registry_snapshot)
+        restored.append("registry")
     return {"restored": restored}
 
 
@@ -380,18 +366,13 @@ def _finish_failed(
     record["error"] = message
     record["finished_at"] = _now()
     if rollback_possible and (registry_snapshot is not None or backups):
-        rollback = _rollback(
-            record,
-            registry_snapshot=registry_snapshot,
-            backups=dict(backups or {}),
-            backup_dir=backup_dir,
-        )
+        rollback = _rollback(registry_snapshot=registry_snapshot, backups=dict(backups or {}))
         record["rolled_back"] = bool(rollback["restored"])
         record["rollback"] = rollback
         _step(record, "rollback", "ok" if rollback["restored"] else "skipped", "已回滚已写入的改动")
-    elif backup_dir:
-        shutil.rmtree(backup_dir, ignore_errors=True)
     _persist_record(record)
+    if backup_dir:
+        shutil.rmtree(backup_dir, ignore_errors=True)
     return record
 
 
@@ -429,13 +410,64 @@ def _new_record(provider_id: str, *, status: str = "running") -> dict[str, Any]:
     }
 
 
-def _recover_stale_switches() -> None:
-    stale = [item for item in _load_journal() if item.get("status") == "running"]
-    for item in stale:
-        item["status"] = "failed"
-        item["error"] = "上次切换进程中断，未完成；可重试"
-        item["finished_at"] = _now()
-        _persist_record(item)
+def _recovery_root(record: dict[str, Any]) -> Path:
+    switch_id = str(record["switch_id"])
+    if len(switch_id) != 16 or any(c not in "0123456789abcdef" for c in switch_id):
+        raise ProviderSwitchError("切换记录无效，无法定位原始备份。")
+    return get_app_config_dir() / "provider-recovery" / switch_id
+
+
+def _prepare_backup(
+    record: dict[str, Any], home: str | Path | None, mutation: _SwitchMutation
+) -> Path:
+    root = _recovery_root(record)
+    root.mkdir(parents=True, exist_ok=False)
+    mutation.backup_dir = str(root)
+    mutation.registry_snapshot = _registry_snapshot()
+    (root / "daily").mkdir()
+    snapshot = mutation.registry_snapshot[1]
+    if snapshot is not None:
+        with atomic_path(root / "registry") as temporary:
+            temporary.write_bytes(snapshot)
+    record["recovery"] = {
+        "daily_root": str(daily_bars_root(home).resolve()),
+        "registry_present": snapshot is not None,
+    }
+    _persist_record(record)
+    return root / "daily"
+
+
+def _restore_interrupted(record: dict[str, Any], home: str | Path | None) -> None:
+    root = _recovery_root(record)
+    meta = record["recovery"]
+    daily = daily_bars_root(home).resolve()
+    if meta["daily_root"] != str(daily) or not (root / "daily").is_dir():
+        raise ProviderSwitchError("数据目录已变更或缺少切换备份，请先恢复原目录。")
+    registry = (root / "registry").read_bytes() if meta["registry_present"] else None
+    backups = {
+        str(daily / file.relative_to(root / "daily")): str(file)
+        for file in (root / "daily").rglob("*.parquet")
+    }
+    _finish_failed(
+        record,
+        "上次切换进程中断，已恢复旧数据和数据源，可重试",
+        backups=backups,
+        registry_snapshot=(registry_path(), registry),
+        backup_dir=str(root),
+        rollback_possible=True,
+    )
+
+
+def recover_interrupted_switches(home: str | Path | None) -> None:
+    """Restore interrupted partition writes before loading data or planning a retry."""
+    with sync_admission_lock:
+        for item in _load_journal():
+            if item.get("status") != "running":
+                continue
+            if item.get("recovery"):
+                _restore_interrupted(item, home)
+            else:
+                _finish_failed(item, "上次切换进程中断，未找到回滚记录，请核对数据。")
 
 
 def _fail_step(
@@ -533,11 +565,11 @@ def _perform_rebase(
         if item.get("asset") and item.get("multiplier") is not None
     }
     try:
-        mutation.backup_dir = tempfile.mkdtemp(prefix="millionaire-provider-rebase-")
+        backup = _prepare_backup(record, data_home, mutation)
         rebased = rebase_daily_adjust(
             multipliers,
             normalize_data_home(data_home),
-            backup_dir=mutation.backup_dir,
+            backup_dir=backup,
         )
         mutation.backups = dict(rebased.get("backups") or {})
         counts = dict(rebased.get("rewritten_rows") or {})
@@ -583,7 +615,6 @@ def _perform_enable(
     fingerprint: str,
     mutation: _SwitchMutation,
 ) -> bool:
-    mutation.registry_snapshot = _registry_snapshot()
     record["previous_owners"] = {
         key: target.state.enabled[key] for key in target.keys if key in target.state.enabled
     }
@@ -629,7 +660,6 @@ def _perform_append_sync(
     *,
     start: str | dt.date | None,
     end: str | dt.date | None,
-    start_sync: bool,
 ) -> bool:
     try:
         sync = _start_append_sync(
@@ -639,7 +669,6 @@ def _perform_append_sync(
             preview,
             start=start,
             end=end,
-            start_sync=start_sync,
         )
     except Exception as exc:
         message = f"启动增量同步失败，已回滚：{exc}"
@@ -654,18 +683,19 @@ def _perform_append_sync(
         )
         return False
     record["sync_task"] = sync
-    _step(
-        record,
-        "start_sync",
-        "ok" if start_sync else "skipped",
-        (
-            f"已启动仅追加新数据的同步任务 {sync['task_id']}"
-            if start_sync
-            else f"已创建待运行同步任务 {sync['task_id']}"
-        ),
-        **sync,
-    )
+    _step(record, "create_sync", "ok", f"已创建待运行同步任务 {sync['task_id']}", **sync)
     return True
+
+
+def _launch_committed(record: dict[str, Any]) -> None:
+    sync = record["sync_task"]
+    try:
+        _launch_sync(sync["task_id"])
+    except RuntimeError as exc:
+        _step(record, "start_sync", "failed", f"任务已创建但未启动，请手动重试：{exc}", **sync)
+        return
+    sync["launched"] = True
+    _step(record, "start_sync", "ok", f"已提交增量同步任务 {sync['task_id']}", **sync)
 
 
 def _verify_and_finish(
@@ -709,8 +739,14 @@ def connect_provider(
 ) -> dict[str, Any]:
     """Connect/switch to ``provider_id`` transactionally; never raises for gates."""
     provider_id = str(provider_id or "").strip()
-    with _SWITCH_LOCK:
-        _recover_stale_switches()
+    from quantide.service.data_sync import data_sync_service
+
+    with sync_admission_lock:
+        if data_sync_service.is_running:
+            return _fail_step(
+                _new_record(provider_id), "preflight", "数据同步正在运行，请结束后重试切换。"
+            )
+        recover_interrupted_switches(data_home)
         record = _new_record(provider_id)
         _persist_record(record)
         target, error = _resolve_target(provider_id, directory)
@@ -751,10 +787,10 @@ def connect_provider(
             mutation,
             start=start,
             end=end,
-            start_sync=start_sync,
         ):
             return record
-        _verify_and_finish(record, target, provider_id, mutation)
+        if _verify_and_finish(record, target, provider_id, mutation) and start_sync:
+            _launch_committed(record)
         return record
 
 
@@ -767,7 +803,7 @@ def defer_provider(provider_id: str) -> dict[str, Any]:
     provider_id = str(provider_id or "").strip()
     if not provider_id:
         raise ProviderSwitchError("缺少 provider_id")
-    with _SWITCH_LOCK:
+    with sync_admission_lock:
         record = _new_record(provider_id, status="deferred")
         _persist_record(record)
     return record

@@ -154,12 +154,15 @@ class SyncParams:
 
     def selected_stages(self) -> tuple[str, ...]:
         """Return the stages this task owns, in canonical execution order."""
-        if not self.stages:
-            return SYNC_STAGES
-        unknown = sorted(set(self.stages) - set(SYNC_STAGES))
-        if unknown:
-            raise ValueError(f"未知同步阶段: {', '.join(unknown)}")
-        wanted = set(self.stages)
+        if self.stages:
+            unknown = sorted(set(self.stages) - set(SYNC_STAGES))
+            if unknown:
+                raise ValueError(f"未知同步阶段: {', '.join(unknown)}")
+            wanted = set(self.stages)
+        else:
+            wanted = set(SYNC_STAGES)
+        if not (self.include_minute or self.minute_assets):
+            wanted.discard("minute_bars")
         return tuple(stage for stage in SYNC_STAGES if stage in wanted)
 
 
@@ -317,26 +320,16 @@ class DataSyncService:
             return self._running_task_id
 
     def _provider_sync(self, dataset: str, params: SyncParams) -> bool:
-        """Route one dataset stage to every enabled extension provider.
+        """Route one dataset stage to enabled extension providers."""
+        from quantide.service.provider_sync import run_stage_provider_sync
 
-        Returns ``True`` when at least one extension provider owns ``dataset``.
-        Provider sync runs in its isolated child; append-only datasets start
-        after the last locally stored date so converted old rows are untouched.
-        """
-        from quantide.data.datasets.ownership import provider_owners_for
-
-        owners = provider_owners_for(dataset)  # type: ignore[arg-type]
-        if not owners:
-            return False
-        start = params.start_date
-        end = params.end_date
-        if dataset == "bars:1d":
-            start = _next_daily_start(start)
-            if start > end:
-                return True
-        for provider_id in owners:
-            _run_provider_sync(provider_id, dataset, start, end)
-        return True
+        return run_stage_provider_sync(
+            dataset,  # type: ignore[arg-type]
+            params,
+            cancel=self._cancel,
+            next_daily_start=_next_daily_start,
+            runner=_run_provider_sync,
+        )
 
     @staticmethod
     def _builtin_markets(stage: str) -> set[str]:
@@ -412,7 +405,9 @@ class DataSyncService:
             self._update_task(task_id, status=STATUS_FAILED, error=str(exc), message="任务阶段无效")
             return False
 
-        with self._lock:
+        from quantide.service.provider_switch import sync_admission_lock
+
+        with sync_admission_lock, self._lock:
             if self._running_task_id is not None:
                 logger.warning("已有同步任务在执行，跳过本次启动")
                 self._update_task(
@@ -611,11 +606,15 @@ class DataSyncService:
         window fetches only its explicit dates.
         """
         from quantide.data.models.daily_bars import daily_bars
+        from quantide.service.provider_sync import reconcile_provider_daily_gaps
 
-        provider_owned = self._provider_sync("bars:1d", params)
-        if provider_owned and self._all_builtin_markets_owned("bars:1d", "daily_bars"):
-            return
         refetch = sorted(set(params.daily_refetch_dates))
+        provider_owned = self._provider_sync("bars:1d", params)
+        all_owned = provider_owned and self._all_builtin_markets_owned("bars:1d", "daily_bars")
+        if provider_owned and refetch and not self._cancel.is_set():
+            reconcile_provider_daily_gaps(refetch, all_markets_owned=all_owned)
+        if all_owned:
+            return
         if refetch and params.selected_stages() == ("daily_bars",):
             # A field-upgrade window only refetches its stored dates explicitly;
             # it never runs the normal missing-date batch fetch.
@@ -753,22 +752,24 @@ class DataSyncService:
 
     def _sync_minute_bars(self, params: SyncParams, task_id: str | None = None) -> None:
         """Backfill supported minutes and evict only committed, verified intervals."""
-        provider_owned = self._provider_sync("bars:30m", params)
-        if provider_owned and self._all_builtin_markets_owned("bars:30m", "minute_bars"):
+        if not (params.include_minute or params.minute_assets):
             return
-        if params.include_minute or params.minute_assets:
+        if params.include_minute:
+            provider_owned = self._provider_sync("bars:30m", params)
+            if provider_owned and self._all_builtin_markets_owned("bars:30m", "minute_bars"):
+                return
 
-            def publish(payload: dict[str, Any]) -> None:
-                if task_id:
-                    payload = {**payload, "task_id": task_id}
-                    self._update_task(
-                        task_id,
-                        progress=int(payload.get("progress") or 0),
-                        message=str(payload.get("message") or "正在同步 minute_bars..."),
-                    )
-                _publish(payload)
+        def publish(payload: dict[str, Any]) -> None:
+            if task_id:
+                payload = {**payload, "task_id": task_id}
+                self._update_task(
+                    task_id,
+                    progress=int(payload.get("progress") or 0),
+                    message=str(payload.get("message") or "正在同步 minute_bars..."),
+                )
+            _publish(payload)
 
-            MinuteBackfill(params, self._cancel, publish).run()
+        MinuteBackfill(params, self._cancel, publish).run()
 
     def _sync_index_weight(self, params: SyncParams) -> None:
         """同步指数成分（逐期抓取，绕过 7000 行上限）。"""

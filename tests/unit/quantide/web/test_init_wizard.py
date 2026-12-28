@@ -1,12 +1,18 @@
 import asyncio
 import datetime
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
+import quantide.config.paths as config_paths
+import quantide.service.init_wizard as init_wizard_module
 from quantide.config.paths import normalize_data_home
-from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS
+from quantide.config.realtime_source import configure_realtime_source, realtime_source
+from quantide.config.tencent_trial import configure_trial, trial_status
+from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP, WIZARD_TOTAL_STEPS
 from quantide.data.models.app_state import AppState
+from quantide.service.init_wizard import InitWizardService
 from quantide.web.pages import init_wizard as init_wizard_page
 from quantide.web.pages import wizard_layout, wizard_state, wizard_sync
 
@@ -28,17 +34,19 @@ def private_edition_wizard_cases(monkeypatch):
 
 
 class FakeRequest:
-    def __init__(self, form_data, query_params=None):
+    def __init__(self, form_data, query_params=None, method="POST"):
         self._form_data = form_data
         self.query_params = query_params or {}
+        self.method = method
 
     async def form(self):
         return self._form_data
 
 
 class FakePageRequest:
-    def __init__(self, query_params=None):
+    def __init__(self, query_params=None, scope=None):
         self.query_params = query_params or {}
+        self.scope = scope if scope is not None else {}
 
 
 class FakeInitWizard:
@@ -427,7 +435,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "data_source": "tushare",
             "tushare_token": "ts-token",
             "history_years": 3,
-                "minute30_mode": "all_shsz",
+            "minute30_mode": "all_shsz",
         }
     ]
     assert fake_wizard.updated_step == 6
@@ -531,10 +539,14 @@ async def test_handle_download_clears_stale_header_error_before_retry(monkeypatc
 async def test_force_reconfigure_keeps_query_and_prefills_saved_values(monkeypatch):
     fake_wizard = FakeInitWizard()
     fake_wizard.state.init_completed = True
+    fake_wizard.state.init_step = WIZARD_FINAL_STEP
     fake_wizard.state.app_home = "/persisted/home"
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
 
     await init_wizard_page.get(FakePageRequest({"force": "true"}))
+    assert fake_wizard.initialization_starts == []
+    assert fake_wizard.state.init_step == WIZARD_FINAL_STEP
+
     landing_html = str(init_wizard_page._render_wizard_main_content(1, fake_wizard.state.to_dict()))
 
     response = await init_wizard_page.handle_step(
@@ -549,7 +561,7 @@ async def test_force_reconfigure_keeps_query_and_prefills_saved_values(monkeypat
     )
     html = str(response)
 
-    assert fake_wizard.initialization_starts == [True]
+    assert fake_wizard.initialization_starts == []
     assert "/init-wizard/step/2?force=true" in landing_html
     assert "/init-wizard/step/3?force=true" in html
     assert "/persisted/home" in html
@@ -689,9 +701,7 @@ async def test_deferred_catch_up_waits_for_background_all_shsz(monkeypatch):
         return True
 
     monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
-    monkeypatch.setattr(
-        wizard_sync, "start_minute30_background_sync", _start_background
-    )
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
     app = SimpleNamespace(state=SimpleNamespace(root_app=None))
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
     assert observed == [(False, False, 1)]
@@ -708,18 +718,14 @@ async def test_start_minute30_background_sync_is_detached_and_triggers_deferred_
     catchups: list[int] = []
     seen: dict[str, object] = {}
 
-    async def _fake_run(
-        state, start, end, request, observe_timeout=None, owner_id=None, origin=""
-    ):
+    async def _fake_run(state, start, end, request, observe_timeout=None, owner_id=None, origin=""):
         seen.update(start=start, end=end, origin=origin, observe_timeout=observe_timeout)
         started.set()
         await release.wait()
         return True
 
     monkeypatch.setattr(wizard_sync, "_run_minute30_sync", _fake_run)
-    monkeypatch.setattr(
-        wizard_sync, "_schedule_maintenance_catch_up", lambda: catchups.append(1)
-    )
+    monkeypatch.setattr(wizard_sync, "_schedule_maintenance_catch_up", lambda: catchups.append(1))
     fake_state = SimpleNamespace(
         app_home="/tmp/fake-home",
         epoch=datetime.date(2023, 1, 1),
@@ -833,9 +839,7 @@ async def test_run_data_sync_all_shsz_is_detached_after_init_completes(monkeypat
         return True
 
     monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
-    monkeypatch.setattr(
-        wizard_sync, "start_minute30_background_sync", _start_background
-    )
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
     app = SimpleNamespace(state=SimpleNamespace(root_app=None))
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
     assert pipeline.create_task.call_count == 1
@@ -960,10 +964,7 @@ def test_step5_blank_token_keeps_optional_tushare_and_baostock_hint():
     assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert (
-        "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。"
-        in html
-    )
+    assert "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。" in html
 
 
 def test_step5_defaults_to_one_year_and_shows_token_date_range_and_probe():
@@ -1173,3 +1174,187 @@ def test_history_confirmation_omits_realtime_checks_when_tencent_is_selected(mon
     assert "实时分钟接口权限" not in html
     assert "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in html
     assert "30 分钟历史数据" not in html
+
+
+class _FlakyAppStateDB:
+    def __init__(self, real_db):
+        self._real_db = real_db
+        self.fail_reads = False
+
+    @property
+    def _initialized(self):
+        return self._real_db._initialized
+
+    @property
+    def conn(self):
+        return self._real_db.conn
+
+    def __getitem__(self, table_name: str):
+        real_table = self._real_db[table_name]
+        if table_name != "app_state" or not self.fail_reads:
+            return real_table
+
+        class _FailingTable:
+            def rows_where(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            def get(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        return _FailingTable()
+
+
+def _cleanup_wizard_db(db):
+    db["app_state"].delete_where("1=1")
+    exists = db.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tencent_trial'"
+    ).fetchone()
+    if exists is not None:
+        db.conn.execute("DELETE FROM tencent_trial")
+        db.conn.commit()
+    init_wizard_page.init_wizard.reset_state_cache()
+
+
+@pytest.mark.asyncio
+async def test_wizard_get_transient_db_error_preserves_completed_setup_and_source(
+    db, monkeypatch, tmp_path
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr(config_paths, "_APP_CONFIG_DIR_OVERRIDE", config_dir)
+
+    service = init_wizard_page.init_wizard
+    monkeypatch.setattr(
+        service, "is_initialized", InitWizardService.is_initialized.__get__(service)
+    )
+    _cleanup_wizard_db(db)
+    try:
+        service.save_state(
+            AppState(
+                init_completed=True,
+                init_completed_at=datetime.datetime(2026, 1, 1, 12, 0, 0),
+                init_step=WIZARD_FINAL_STEP,
+                app_home=str(tmp_path / "market"),
+            )
+        )
+        configure_trial(True)
+        configure_realtime_source("tencent")
+        service.reset_state_cache()
+
+        flaky_db = _FlakyAppStateDB(db)
+        flaky_db.fail_reads = True
+        monkeypatch.setattr(init_wizard_module, "db", flaky_db)
+
+        session: dict[str, object] = {}
+        response = await init_wizard_page.get(FakePageRequest(scope={"session": session}))
+
+        assert getattr(response, "status_code", None) == 503
+        assert "initializing" not in session
+        assert service._state is None
+
+        flaky_db.fail_reads = False
+
+        assert service.is_initialized() is True
+        persisted = service.get_state(force_refresh=True)
+        assert persisted.init_completed is True
+        assert persisted.init_step == WIZARD_FINAL_STEP
+        assert realtime_source() == "tencent"
+        assert trial_status().enabled is True
+
+        normal_response = await init_wizard_page.get(FakePageRequest(scope={"session": {}}))
+        assert isinstance(normal_response, init_wizard_page.RedirectResponse)
+        assert normal_response.headers["location"] == "/"
+        assert service.get_state(force_refresh=True).init_step == WIZARD_FINAL_STEP
+        assert realtime_source() == "tencent"
+        assert trial_status().enabled is True
+    finally:
+        _cleanup_wizard_db(db)
+
+
+@pytest.mark.asyncio
+async def test_wizard_get_force_after_completed_setup_is_non_destructive(db, monkeypatch, tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr(config_paths, "_APP_CONFIG_DIR_OVERRIDE", config_dir)
+
+    service = init_wizard_page.init_wizard
+    monkeypatch.setattr(
+        service, "is_initialized", InitWizardService.is_initialized.__get__(service)
+    )
+    _cleanup_wizard_db(db)
+    try:
+        service.save_state(
+            AppState(
+                init_completed=True,
+                init_completed_at=datetime.datetime(2026, 1, 1, 12, 0, 0),
+                init_step=WIZARD_FINAL_STEP,
+                app_home=str(tmp_path / "market"),
+            )
+        )
+        configure_trial(True)
+        configure_realtime_source("tushare")
+
+        session: dict[str, object] = {}
+        response = await init_wizard_page.get(
+            FakePageRequest({"force": "true"}, scope={"session": session})
+        )
+
+        assert "/init-wizard/step/2?force=true" in "".join(str(part) for part in response)
+        assert "initializing" not in session
+        persisted = service.get_state(force_refresh=True)
+        assert persisted.init_completed is True
+        assert persisted.init_step == WIZARD_FINAL_STEP
+        assert service.is_initialized() is True
+        assert realtime_source() == "tushare"
+        assert trial_status().enabled is True
+    finally:
+        _cleanup_wizard_db(db)
+
+
+@pytest.mark.asyncio
+async def test_wizard_get_actual_first_install_persists_step_one_and_clears_abandoned_source(
+    db, monkeypatch, tmp_path
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr(config_paths, "_APP_CONFIG_DIR_OVERRIDE", config_dir)
+
+    service = init_wizard_page.init_wizard
+    monkeypatch.setattr(
+        service, "is_initialized", InitWizardService.is_initialized.__get__(service)
+    )
+    _cleanup_wizard_db(db)
+    try:
+        configure_trial(True)
+        configure_realtime_source("tencent")
+
+        session: dict[str, object] = {}
+        response = await init_wizard_page.get(FakePageRequest(scope={"session": session}))
+
+        assert "/init-wizard/step/2" in "".join(str(part) for part in response)
+        assert session.get("initializing") is True
+        persisted = service.get_state(force_refresh=True)
+        assert persisted.init_completed is False
+        assert persisted.init_step == 1
+        assert persisted.init_started_at is not None
+        assert realtime_source() == "none"
+        assert trial_status().enabled is False
+    finally:
+        _cleanup_wizard_db(db)
+
+
+@pytest.mark.asyncio
+async def test_handle_step_get_does_not_persist_step(monkeypatch):
+    fake_wizard = FakeInitWizard()
+    fake_wizard.state.init_completed = True
+    fake_wizard.state.init_step = WIZARD_FINAL_STEP
+    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
+
+    response = await init_wizard_page.handle_step(
+        FakeRequest({}, query_params={"force": "true"}, method="GET"),
+        2,
+    )
+
+    assert 'id="wizard-header-region"' in str(response)
+    assert fake_wizard.updated_step is None
+    assert fake_wizard.state.init_step == WIZARD_FINAL_STEP

@@ -203,7 +203,20 @@ rollback() {
         printf '%s\n' 'data restore: not attempted (in-place restore of the live profile is not implemented).' >&2
         printf '%s\n' 'Restore that backup into a fresh directory before starting any service.' >&2
     elif [ "$stopped" = true ] && [ -n "$previous" ]; then
-        if "$previous/millionaire" service start "$@" >/dev/null 2>&1; then
+        # Activation rollback unregistered the shared service and login UI.
+        # Before activation the prior registration is still intact.
+        if [ "$switched" = true ] && ! "$previous/millionaire" service install "$@" >/dev/null 2>&1; then
+            echo 'Installation failed; previous service registration failed. Reinstall the previous service manually.' >&2
+        elif "$previous/millionaire" service start "$@" >/dev/null 2>&1; then
+            if [ "$switched" = true ]; then
+                if [ "$scope" = system ]; then
+                    set -- --system
+                else
+                    set --
+                fi
+                "$previous/millionaire" control --install "$@" >/dev/null 2>&1 ||
+                    echo 'Previous desktop controller registration failed.' >&2
+            fi
             printf '%s\n' 'Installation failed; the previous service was restarted and the previous installation is active.' >&2
         else
             printf '%s\n' 'Installation failed; the previous service could not be restarted.' >&2

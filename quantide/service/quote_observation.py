@@ -581,6 +581,7 @@ class Observation:
                 self._auto_feedback(path, state)
 
     def _loop(self, path: Path, source: str, state: Row) -> None:
+        quote_replay.recover_capture(path, state)
         feed = _bound_feed(source, state)
         while not self._stop.is_set():
             now = market_now()

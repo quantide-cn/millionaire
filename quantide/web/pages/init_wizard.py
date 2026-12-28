@@ -17,7 +17,7 @@ from fasthtml.common import (
 )
 from loguru import logger
 from monsterui.all import *
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from quantide.config.features import supports_live_trading
 from quantide.config.realtime_source import configure_realtime_source
@@ -227,37 +227,60 @@ from quantide.web.pages.wizard_sync import (
 """
 
 
+def _is_completed_setup(state: AppState, *, initialized: bool) -> bool:
+    """Return whether setup has already completed at least once."""
+    return bool(initialized or state.init_completed or state.init_completed_at is not None)
+
+
+def _reset_abandoned_first_install_sources() -> None:
+    """Clear a stale realtime choice from an abandoned first-install attempt.
+
+    Disabling only clears ``enabled``; the trial deadline recorded in
+    ``first_enabled_at`` is preserved.
+    """
+    try:
+        configure_trial(False)
+    except RuntimeError:
+        pass
+    configure_realtime_source("none")
+
+
 @rt("/")
-async def get(request: Request) -> FT | RedirectResponse:
+async def get(request: Request) -> FT | RedirectResponse | HTMLResponse:
     """初始化向导主页"""
+    force = _request_in_force_mode(request)
+
+    try:
+        state = init_wizard.get_state(force_refresh=True)
+        is_init = bool(state.is_fully_initialized or init_wizard.is_initialized())
+    except Exception as e:
+        logger.warning(f"检查初始化状态时出错：{e}")
+        return HTMLResponse("初始化状态暂时无法读取，请稍后重试。", status_code=503)
+
+    if not force and is_init:
+        _set_reconfigure_mode(False)
+        return RedirectResponse("/")
+
+    completed_setup = _is_completed_setup(state, initialized=is_init)
+    _set_reconfigure_mode(force)
+
+    if completed_setup:
+        form_data = {**state.to_dict(), "init_step": 1}
+        return InitWizardPage(step=1, form_data=form_data)
+
     session = getattr(request, "scope", {}).get("session")
     if isinstance(session, dict):
         session["initializing"] = True
-    force = _request_in_force_mode(request)
-    _set_reconfigure_mode(force)
 
     if not force:
-        try:
-            is_init = init_wizard.is_initialized()
-            if is_init:
-                return RedirectResponse("/")
-        except RuntimeError as e:
-            logger.warning(f"检查初始化状态时出错：{e}")
-        # A fresh wizard run must not inherit a stale realtime choice from an
-        # abandoned attempt. Disabling only clears "enabled"; the trial deadline
-        # recorded in first_enabled_at is preserved.
-        try:
-            configure_trial(False)
-        except RuntimeError:
-            pass
-        configure_realtime_source("none")
+        _reset_abandoned_first_install_sources()
 
     try:
-        init_wizard.start_initialization(reset_step=True)
-    except RuntimeError as e:
+        state = init_wizard.start_initialization(reset_step=True)
+    except Exception as e:
         logger.warning(f"开始初始化流程时出错：{e}")
+        return HTMLResponse("初始化状态暂时无法写入，请稍后重试。", status_code=503)
 
-    state = init_wizard.get_state(force_refresh=True)
     return InitWizardPage(step=1, form_data=state.to_dict())
 
 
@@ -610,7 +633,8 @@ async def handle_step(request: Request, step: int) -> Any:
             if result is not None:
                 return result
 
-    init_wizard.update_step(step)
+    if method != "GET":
+        init_wizard.update_step(step)
     state = init_wizard.get_state(force_refresh=True)
     state_dict = state.to_dict()
     return _render_wizard_main_content(step, state_dict, current_step_value=step)

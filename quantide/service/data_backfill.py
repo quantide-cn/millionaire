@@ -18,6 +18,7 @@ class BackfillWindow:
     end: datetime.date
     phase: str
     datasets: tuple[str, ...]
+    target_dates: tuple[datetime.date, ...] = ()
 
     @property
     def label(self) -> str:

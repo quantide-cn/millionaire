@@ -31,6 +31,13 @@ class AdapterRegistry:
         bucket = self._items.setdefault(capability, {})
         bucket[name] = adapter
 
+    def unregister(self, capability: str, name: str) -> Any | None:
+        """移除已注册的适配器。"""
+        bucket = self._items.get(capability)
+        if not bucket:
+            return None
+        return bucket.pop(name, None)
+
     def resolve(self, capability: str, name: str) -> Any:
         """解析适配器.
 

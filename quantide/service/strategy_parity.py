@@ -514,11 +514,14 @@ def _replay_intraday(
         store=store,
     )
     strategy.broker = proxy
+    previous = None
     for slot in slots:
+        if previous != slot.date():
+            _prepare_day(broker, previous, slot.date())
+            previous = slot.date()
         broker.use_bucket(_bucket_rows(slot), slot)
         broker._price_cache.clear()
         _drain_bar_intents(store, broker, runtime_id, slot)
-        broker.settle_t1()
         proxy._signal_bar = slot
         _decide(strategy, slot, on_decision)
     broker.use_bucket(_bucket_rows(slots[-1]), slots[-1])

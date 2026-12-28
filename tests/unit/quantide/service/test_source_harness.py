@@ -533,3 +533,19 @@ def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, prof
     assert start.call_count == 1 and start.call_args.args[0] == key
     context = str(round_messages(key, start.call_args.args[1]))
     assert "private-response" not in context and ENDPOINT not in context
+
+
+def test_tool_limit_summary_requires_saved_observation_for_this_draft(profile, monkeypatch):
+    digest = write_wire(monkeypatch)
+    write = dict(stage="mapping", provider_id=ID, source_hash=digest, smoke_check={"passed": True})
+    check = dict(stage="wind_tunnel", provider_id=ID, fingerprint=digest, status_text="PASS")
+    monkeypatch.setattr(obs, "_next_day", lambda _: DATE)
+    state = obs._new_state(digest, ",".join(SYMBOLS), ENDPOINT)
+    path = tools.draft_path(ID)
+    obs._save(path, state)
+    assert "自动安排" in tools.checked_draft_summary(ID, [write])
+    assert "自动安排" in tools.checked_draft_summary(ID, [write, check])
+    assert not tools.checked_draft_summary(ID, [write, dict(check, fingerprint="stale")])
+    for change in (dict(paused=True), dict(status="FAIL"), dict(run_id="")):
+        obs._save(path, dict(state, **change))
+        assert not tools.checked_draft_summary(ID, [write])

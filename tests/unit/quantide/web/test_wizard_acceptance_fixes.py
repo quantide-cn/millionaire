@@ -22,7 +22,7 @@ def test_wizard_page_sets_millionaire_title_not_fasthtml_default(monkeypatch):
     monkeypatch.setattr(wizard_mod.init_wizard, "is_initialized", lambda: False)
     monkeypatch.setattr(wizard_mod.init_wizard, "get_state", lambda force_refresh=False: state)
     monkeypatch.setattr(
-        wizard_mod.init_wizard, "start_initialization", lambda reset_step=True: None
+        wizard_mod.init_wizard, "start_initialization", lambda reset_step=True: state
     )
     monkeypatch.setattr(wizard_mod, "load_access_report", lambda st: None)
 
@@ -166,7 +166,9 @@ def test_backtest_date_defaults_align_to_local_daily_bars_and_error_links_to_mar
     )
     assert "超出本地已有数据范围" in modal_html
     assert "2025-12-08 ～ 2026-12-07" in modal_html
-    assert "/data/market/?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08" in modal_html
+    assert (
+        "/data/market/?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08" in modal_html
+    )
     assert "missing_window:bars:1d[SZ]" in modal_html
 
 

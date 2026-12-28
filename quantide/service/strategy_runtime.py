@@ -471,7 +471,6 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
                     runtime_id, status="blocked", block_scope="edition", block_reason=str(exc)
                 )
                 raise
-            self._mark_runtime_status(runtime_id, status="running")
             return runtime
 
     def backtest_deployment_modes(self, portfolio_id: str) -> dict[str, dict[str, Any]]:
@@ -755,24 +754,19 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         )
         self._store_runtime_entry(runtime, bool(params["persist"]), gate_meta)
         _attach_runtime_tasks(runtime)
-        runtime.thread.start()
+        try:
+            runtime.thread.start()
+        except Exception as exc:
+            self._mark_runtime_failed(runtime, exc)
+            self._finish_session(runtime)
+            raise
         return runtime
 
     def _run_strategy_loop(self, runtime: StrategyRuntime, interval: str, market_data: Any) -> None:
         asyncio.run(self._strategy_loop(runtime, interval, market_data))
 
     def _apply_live_broker_config(self, runtime: StrategyRuntime) -> None:
-        """把 strategy config / 类属性中的 cheat_on_close / execution_window / slippage 注入
-
-        broker wrapper.
-
-        #45 followup: 原 set_strategy_runtime_config 从未被调用,
-        GatewayBrokerWrapper._strategy_cheat_on_close 永远默认 True,
-        导致 cheat_on_close=False 路径上的 DeferredOrderQueue 实际是死代码.
-        #45 followup2: config 缺 cheat_on_close 时, 读策略类属性 (与
-        BacktestRunner._resolve_cheat_on_close 对齐),
-        否则把 cheat_on_close=True 类属性策略强制改成 deferred-order 路径, 违反 #46 契约.
-        """
+        """将执行计划与滑点传给网关，缺省时读取策略类配置。"""
         config = runtime.config or {}
         from quantide.service.backtest_options import ExecutionPlan, resolve_execution
 
@@ -787,11 +781,8 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             except Exception:
                 strategy_cls = None
             plan = resolve_execution(config, strategy_cls)
-        # Every order that reaches the gateway is already at its executable
-        # moment: next-open orders are held by the runtime's durable intent
-        # queue, and cheat-on-close orders are submitted inside the close
-        # window.  The gateway's own deferred queue must not add a second delay,
-        # which is exactly the inversion this flag used to cause.
+        # The runtime already deferred next-open orders. A second gateway
+        # queue would delay both execution modes beyond their intended time.
         cheat_on_close = plan.queued or plan.mode == "cheat_on_close"
         live_execution_window = str(config.get("live_execution_window", "auction"))
         live_execution_slippage = float(config.get("live_execution_slippage", 0.001))
@@ -849,8 +840,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         from quantide.service.strategy_tasks import strategy_task_manager
 
         runtime.updated_at = datetime.datetime.now()
-        strategy_task_manager.detach(runtime.runtime_id)
         with self._lock:
+            if self._strategy_runtimes.get(runtime.runtime_id) is not runtime:
+                return
+            strategy_task_manager.detach(runtime.runtime_id)
             spec = self._runtime_specs.get(runtime.runtime_id)
             if spec is not None and not getattr(self, "_shutting_down", False):
                 spec["status"] = runtime.status
@@ -863,6 +856,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             session = self._prepare_session(runtime, interval)
         except Exception as exc:
             self._mark_runtime_failed(runtime, exc)
+            self._finish_session(runtime)
             logger.exception("策略启动检查失败")
             return
         try:
@@ -889,6 +883,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         runtime.error = str(exc)
         runtime.updated_at = datetime.datetime.now()
         with self._lock:
+            current = self._strategy_runtimes.get(runtime.runtime_id)
+            if current is not None and current is not runtime:
+                return
             spec = self._runtime_specs.get(runtime.runtime_id)
             if spec is not None:
                 spec["status"] = "failed"

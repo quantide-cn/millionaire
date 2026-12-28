@@ -11,9 +11,12 @@ from fasthtml.common import (
     A,
     Div,
     Input,
+    Li,
     P,
     Script,
     Span,
+    Ul,
+    to_xml,
 )
 from loguru import logger
 from monsterui.all import *
@@ -26,7 +29,7 @@ from monsterui.all import (
     UkIcon,
 )
 from starlette.requests import Request
-from starlette.responses import RedirectResponse
+from starlette.responses import HTMLResponse, RedirectResponse
 
 from quantide.config.features import supports_live_trading
 from quantide.core.enums import BrokerKind
@@ -34,11 +37,14 @@ from quantide.core.ports.broker import BrokerPort
 from quantide.core.ports.market_data import MarketDataPort
 from quantide.core.runtime.registration import register_port_backed_broker
 from quantide.data.sqlite import db
+from quantide.service import sim_accounts as sim_accounts_service
 from quantide.service.registry import BrokerRegistry
 from quantide.service.sim_broker import PaperBroker
 from quantide.web.application import fast_app
 from quantide.web.components.navigation import SystemBreadcrumb
 from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.response import page_document
+from quantide.web.pages.system._flash import flash_banner
 from quantide.web.session_data import SessionData
 from quantide.web.theme import AppTheme
 
@@ -58,15 +64,31 @@ def _account_capital_values(
     return principal, total
 
 
-def _get_registry(req: Request) -> BrokerRegistry:
-    return cast(BrokerRegistry, req.scope.get("registry"))
+def _get_registry(req: Request) -> BrokerRegistry | None:
+    return req.scope.get("registry")
+
+
+def _get_runtime(req: Request) -> Any:
+    app = getattr(req, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "runtime", None)
+
+
+def _get_adapters(req: Request) -> Any:
+    runtime = _get_runtime(req)
+    return getattr(runtime, "adapters", None) if runtime is not None else None
 
 
 def _get_market_data(req: Request) -> MarketDataPort | None:
-    runtime = getattr(req.app.state, "runtime", None)
+    runtime = _get_runtime(req)
     if runtime is None:
         return None
     return cast(MarketDataPort | None, getattr(runtime, "market_data", None))
+
+
+def _is_htmx_request(req: Request) -> bool:
+    headers = getattr(req, "headers", None) or {}
+    return str(headers.get("HX-Request", headers.get("hx-request", ""))).lower() == "true"
 
 
 def LiveAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
@@ -106,14 +128,14 @@ def LiveAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
                 ),
                 Button(
                     "删除",
-                    cls=("q-btn q-btn--sm text-red-600 border-red-600 ml-2"),
+                    cls=("q-btn q-btn--sm q-btn--ghost ml-2"),
                     hx_delete=f"/system/accounts/live/{account.get('id')}",
                     hx_confirm="确定要删除此账号吗？",
                     hx_target="#live-accounts-list",
                 ),
                 Button(
                     "刷新",
-                    cls=("q-btn q-btn--sm text-gray-600 ml-2"),
+                    cls=("q-btn q-btn--sm q-btn--ghost ml-2"),
                     hx_post=f"/system/accounts/live/{account.get('id')}/refresh",
                     hx_target="#live-accounts-list",
                 ),
@@ -123,6 +145,76 @@ def LiveAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
         ),
         cls="mb-3",
     )
+
+
+def _sim_delete_controls(account: dict[str, Any]) -> list[Any]:
+    """Render delete controls for a simulation account, disabling protected ones."""
+    account_id = str(account.get("id") or "")
+    block_reason = str(account.get("delete_block_reason") or "")
+    if block_reason:
+        return [
+            Button(
+                "删除",
+                type="button",
+                disabled=True,
+                title=block_reason,
+                cls="q-btn q-btn--sm q-btn--ghost text-gray-400 cursor-not-allowed ml-2",
+            )
+        ]
+    return [
+        Button(
+            "删除",
+            type="button",
+            cls=("q-btn q-btn--sm q-btn--ghost ml-2"),
+            onclick=(
+                f"document.getElementById('delete-dialog-{account_id}').classList.remove('hidden')"
+            ),
+        ),
+        ConfirmDialogModal(
+            dialog_id=f"delete-dialog-{account_id}",
+            title="删除账户",
+            message=f'确定要删除账户 "{account.get("name")}" 吗？此操作不可恢复。',
+            confirm_url=f"/system/accounts/sim/{account_id}/delete",
+        ),
+    ]
+
+
+def _sim_reset_controls(account: dict[str, Any]) -> list[Any]:
+    """Render reset controls only when the underlying broker explicitly supports reset."""
+    if not account.get("supports_reset", False):
+        return []
+    account_id = str(account.get("id") or "")
+    return [
+        Button(
+            "重置",
+            type="button",
+            cls=("q-btn q-btn--sm q-btn--ghost ml-2"),
+            onclick=(
+                f"document.getElementById('reset-dialog-{account_id}').classList.remove('hidden')"
+            ),
+        ),
+        ConfirmDialogModal(
+            dialog_id=f"reset-dialog-{account_id}",
+            title="重置账户",
+            message=f'确定要重置账户 "{account.get("name")}" 吗？这将清空所有持仓和订单。',
+            confirm_url=f"/system/accounts/sim/{account_id}/reset",
+        ),
+    ]
+
+
+def _sim_protection_badge(account: dict[str, Any]) -> Any:
+    """Render a compact status badge when an account is protected from deletion."""
+    reason = str(account.get("delete_block_reason") or "")
+    if not reason:
+        return None
+    code = str(account.get("delete_block_code") or "")
+    label = "运行中" if code == "running" else "受保护"
+    badge_cls = (
+        "ml-2 px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700"
+        if code == "running"
+        else "ml-2 px-2 py-0.5 rounded-full text-xs bg-gray-100 text-gray-600"
+    )
+    return Span(label, title=reason, cls=badge_cls)
 
 
 def SimAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
@@ -143,6 +235,7 @@ def SimAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
                     Div(
                         Span("★", cls="text-[#e41815] mr-1") if is_active else "",
                         Span(account.get("name", ""), cls="font-medium text-gray-900"),
+                        _sim_protection_badge(account),
                         cls="flex items-center",
                     ),
                     Div(
@@ -167,32 +260,10 @@ def SimAccountCard(account: dict[str, Any], is_active: bool = False) -> Any:
                 A(
                     "收益归因",
                     href=f"/attribution/{account.get('id')}",
-                    cls="q-btn q-btn--sm text-gray-700 ml-2",
+                    cls="q-btn q-btn--sm q-btn--ghost ml-2",
                 ),
-                Button(
-                    "删除",
-                    type="button",
-                    cls=("q-btn q-btn--sm text-red-600 border-red-600 ml-2"),
-                    onclick=f"document.getElementById('delete-dialog-{account.get('id')}').classList.remove('hidden')",
-                ),
-                ConfirmDialogModal(
-                    dialog_id=f"delete-dialog-{account.get('id')}",
-                    title="删除账户",
-                    message=f'确定要删除账户 "{account.get("name")}" 吗？此操作不可恢复。',
-                    confirm_url=f"/system/accounts/sim/{account.get('id')}/delete",
-                ),
-                Button(
-                    "重置",
-                    type="button",
-                    cls=("q-btn q-btn--sm text-gray-600 ml-2"),
-                    onclick=f"document.getElementById('reset-dialog-{account.get('id')}').classList.remove('hidden')",
-                ),
-                ConfirmDialogModal(
-                    dialog_id=f"reset-dialog-{account.get('id')}",
-                    title="重置账户",
-                    message=f'确定要重置账户 "{account.get("name")}" 吗？这将清空所有持仓和订单。',
-                    confirm_url=f"/system/accounts/sim/{account.get('id')}/reset",
-                ),
+                *_sim_delete_controls(account),
+                *_sim_reset_controls(account),
                 cls="flex items-center",
             ),
             cls="flex items-center justify-between p-4 border border-gray-200 rounded-lg",
@@ -235,12 +306,42 @@ def ConfirmDialogModal(
     )
 
 
+def _account_feedback_banners(
+    *,
+    success_message: str | None = None,
+    error_message: str | None = None,
+    failure_details: list[str] | None = None,
+) -> list[Any]:
+    """Render inline success and failure feedback banners for account operations."""
+    banners: list[Any] = []
+    if success_message:
+        banners.append(flash_banner(success_message, "success"))
+    if error_message or failure_details:
+        items = [Li(detail, cls="ml-4 list-disc") for detail in (failure_details or [])]
+        banners.append(
+            Div(
+                P(error_message, cls="font-medium") if error_message else None,
+                Ul(*items, cls="mt-2 space-y-1") if items else None,
+                id="account-operation-alert",
+                role="alert",
+                cls=(
+                    "mb-4 rounded-lg border px-4 py-3 text-sm bg-red-50 border-red-200 text-red-700"
+                ),
+            )
+        )
+    return banners
+
+
 def AccountsPage(
     live_accounts: list[dict[str, Any]],
     sim_accounts: list[dict[str, Any]],
     active_kind: str = "",
     active_id: str = "",
     show_create_modal: bool = False,
+    *,
+    success_message: str | None = None,
+    error_message: str | None = None,
+    failure_details: list[str] | None = None,
 ) -> Any:
     """账号管理页面主内容"""
     # 弹窗显示脚本
@@ -270,6 +371,11 @@ def AccountsPage(
                 cls="text-sm text-gray-600 mt-1",
             ),
             cls="mb-6",
+        ),
+        *_account_feedback_banners(
+            success_message=success_message,
+            error_message=error_message,
+            failure_details=failure_details,
         ),
         # 实盘账户区域（仅私有版；CE 不展示任何实盘账户控件）
         Div(
@@ -314,15 +420,20 @@ def AccountsPage(
             Div(
                 H2("模拟交易账户", cls="text-lg font-semibold text-gray-900"),
                 Button(
-                    "清空所有模拟交易账户",
+                    "删除空闲无历史账户",
                     type="button",
-                    cls=("q-btn q-btn--sm text-red-600 border-red-600"),
+                    cls=("q-btn q-btn--sm q-btn--ghost"),
                     onclick="document.getElementById('delete-all-dialog').classList.remove('hidden')",
-                ),
+                )
+                if any(not a.get("delete_block_reason") for a in sim_accounts)
+                else None,
                 ConfirmDialogModal(
                     dialog_id="delete-all-dialog",
-                    title="清空所有账户",
-                    message="确定要清空所有模拟交易账户吗？此操作不可恢复！",
+                    title="删除空闲无历史账户",
+                    message=(
+                        "确定要清空所有空闲且无历史记录的模拟交易账户吗？"
+                        "运行中、已关联策略或含持仓/交易历史的账户将被保护并保留。"
+                    ),
                     confirm_url="/system/accounts/sim/all/delete",
                 ),
                 cls="px-6 py-4 border-b border-gray-200 flex items-center justify-between",
@@ -360,31 +471,64 @@ def AccountsPage(
     )
 
 
-def accounts_list(request: Request) -> Any:
-    """账号管理主页面"""
+def _build_accounts_page(
+    request: Request,
+    *,
+    success_message: str | None = None,
+    error_message: str | None = None,
+    failure_details: list[str] | None = None,
+) -> Any:
+    """Build the accounts page body from request session and registry state."""
+    session = request.scope.get("session", {})
+    reg = _get_registry(request)
+    query_params = getattr(request, "query_params", {}) or {}
+    return AccountsPage(
+        _managed_accounts(reg, BrokerKind.QMT) if supports_live_trading() else [],
+        _managed_accounts(reg, BrokerKind.SIMULATION),
+        session.get("active_account_kind", ""),
+        session.get("active_account_id", ""),
+        query_params.get("create_sim") == "1",
+        success_message=success_message,
+        error_message=error_message,
+        failure_details=failure_details,
+    )
+
+
+def _render_accounts_view(
+    request: Request,
+    *,
+    success_message: str | None = None,
+    error_message: str | None = None,
+    failure_details: list[str] | None = None,
+    status_code: int = 200,
+) -> Any:
+    """Render the accounts management page, preserving an explicit HTTP status on errors."""
     session = request.scope.get("session", {})
     layout = MainLayout(title="账号管理", user=session.get("auth"))
     layout.header_active = "系统维护"
     layout.set_sidebar_active("/system/accounts")
+    layout.set_main_block(
+        lambda: _build_accounts_page(
+            request,
+            success_message=success_message,
+            error_message=error_message,
+            failure_details=failure_details,
+        )
+    )
+    rendered = layout.render(request)
+    if status_code == 200:
+        return rendered
+    html = (
+        to_xml(rendered)
+        if _is_htmx_request(request)
+        else to_xml(page_document(rendered, title="账号管理"))
+    )
+    return HTMLResponse(html, status_code=status_code)
 
-    reg = _get_registry(request)
 
-    # 获取活动账号
-    active_kind = session.get("active_account_kind", "")
-    active_id = session.get("active_account_id", "")
-
-    # 获取所有账号
-    live_accounts = _managed_accounts(reg, BrokerKind.QMT) if supports_live_trading() else []
-    sim_accounts = _managed_accounts(reg, BrokerKind.SIMULATION)
-
-    # 检查是否需要显示创建弹窗
-    show_create_modal = request.query_params.get("create_sim") == "1"
-
-    def main_block() -> Any:
-        return AccountsPage(live_accounts, sim_accounts, active_kind, active_id, show_create_modal)
-
-    layout.set_main_block(main_block)
-    return layout.render(request)
+def accounts_list(request: Request) -> Any:
+    """账号管理主页面"""
+    return _render_accounts_view(request)
 
 
 @rt("/")
@@ -414,25 +558,22 @@ def _auto_select_latest_account(
     if not reg:
         return None
 
-    # 获取所有模拟账户
-    sim_accounts = []
+    sim_accounts: list[dict[str, str]] = []
     for info in reg.list_by_kind(BrokerKind.SIMULATION):
-        account_id = info.get("id")
-        if account_id:
-            # 从数据库获取创建时间
-            pf = db.get_portfolio(account_id)
-            if pf:
-                sim_accounts.append(
-                    {
-                        "id": account_id,
-                        "kind": BrokerKind.SIMULATION.value,
-                        "start": pf.start,
-                    }
-                )
+        account_id = str(info.get("id") or "")
+        if not account_id:
+            continue
+        pf = db.get_portfolio(account_id) if db.is_ready else None
+        sim_accounts.append(
+            {
+                "id": account_id,
+                "kind": BrokerKind.SIMULATION.value,
+                "start": str(pf.start) if pf and pf.start else "",
+            }
+        )
 
     if sim_accounts:
-        # 按创建时间排序，选择最新的
-        sim_accounts.sort(key=lambda x: x.get("start") or "", reverse=True)
+        sim_accounts.sort(key=lambda item: item["start"], reverse=True)
         latest = sim_accounts[0]
         session["active_account_kind"] = latest["kind"]
         session["active_account_id"] = latest["id"]
@@ -454,77 +595,92 @@ def _auto_select_latest_account(
 
 @rt("/sim/all/delete", methods=["POST"])
 def delete_all_sim_accounts(req: Request) -> Any:
-    """清空所有仿真账号"""
+    """清空所有空闲且无历史记录的仿真账号，并逐账户汇报失败原因。"""
     logger.info("DELETE ALL request received")
 
     reg = _get_registry(req)
     session = req.scope.get("session", {})
+    result = sim_accounts_service.delete_all_sim_accounts(
+        registry=reg,
+        adapters=_get_adapters(req),
+        store=db,
+    )
 
-    if reg:
-        for info in reg.list_by_kind(BrokerKind.SIMULATION):
-            account_id = info.get("id")
-            if account_id:
-                reg.unregister(BrokerKind.SIMULATION, account_id)
-                # 从数据库删除
-                try:
-                    db.delete_portfolio(account_id)
-                    logger.info(f"Deleted portfolio: {account_id}")
-                except Exception as e:
-                    print(f"Failed to delete portfolio {account_id} from db: {e}")
+    active_kind = session.get("active_account_kind", "")
+    active_id = session.get("active_account_id", "")
+    if active_kind == BrokerKind.SIMULATION.value and active_id in result.deleted_ids:
+        _auto_select_latest_account(reg, session)
 
-    # 清除活动账户
-    session["active_account_kind"] = ""
-    session["active_account_id"] = ""
+    if not result.failed:
+        logger.info("Deleted {} simulation accounts", len(result.deleted))
+        return RedirectResponse(url="/system/accounts", status_code=303)
 
-    logger.info("All accounts deleted")
-
-    # 重定向到账户列表页面
-    return RedirectResponse(url="/system/accounts", status_code=303)
+    success_message: str | None = None
+    if result.deleted:
+        removed_names = "、".join(
+            f"{item.account_name}（{item.account_id}）" for item in result.deleted
+        )
+        success_message = f"已删除 {len(result.deleted)} 个空闲仿真账户：{removed_names}"
+    failure_details = [
+        f"{item.account_name}（{item.account_id}）：{item.reason}"
+        if item.account_id
+        else item.reason
+        for item in result.failed
+    ]
+    return _render_accounts_view(
+        req,
+        success_message=success_message,
+        error_message=f"以下 {len(result.failed)} 个仿真账户未能删除：",
+        failure_details=failure_details,
+        status_code=result.http_status,
+    )
 
 
 @rt("/sim/{account_id}/delete", methods=["POST"])
 def delete_sim_account(req: Request, account_id: str) -> Any:
-    """删除仿真账号"""
-    logger.info(f"DELETE request received for account: {account_id}")
+    """删除仿真账号（仅允许删除空闲且无历史记录的账户）。"""
+    logger.info("DELETE request received for account: {}", account_id)
 
     reg = _get_registry(req)
     session = req.scope.get("session", {})
     active_kind = session.get("active_account_kind", "")
     active_id = session.get("active_account_id", "")
 
-    logger.info(f"Registry: {reg}, Active: {active_kind}:{active_id}")
+    result = sim_accounts_service.delete_sim_account(
+        account_id,
+        registry=reg,
+        adapters=_get_adapters(req),
+        store=db,
+    )
+    if not result.deleted:
+        return _render_accounts_view(
+            req,
+            error_message=(
+                f"无法删除账户「{result.account_name}」（{account_id}）：{result.reason}"
+            ),
+            status_code=result.http_status,
+        )
 
-    if reg:
-        reg.unregister(BrokerKind.SIMULATION, account_id)
-        logger.info(f"Unregistered account: {account_id}")
-
-    # 从数据库删除 portfolio
-    try:
-        db.delete_portfolio(account_id)
-    except Exception as e:
-        print(f"Failed to delete portfolio from db: {e}")
-
-    # 如果删除的是当前活动账户，自动选择最新账户
     if active_kind == BrokerKind.SIMULATION.value and active_id == account_id:
         _auto_select_latest_account(reg, session)
 
-    # 重定向到账户列表页面
     return RedirectResponse(url="/system/accounts", status_code=303)
 
 
 @rt("/sim/{account_id}/reset", methods=["POST"])
 def reset_sim_account(req: Request, account_id: str) -> Any:
-    """重置仿真账号"""
-    logger.info(f"RESET request received for account: {account_id}")
+    """重置仿真账号；不支持重置的 broker 显式拒绝。"""
+    logger.info("RESET request received for account: {}", account_id)
 
     reg = _get_registry(req)
-    if reg:
-        broker = reg.get(BrokerKind.SIMULATION, account_id)
-        if broker and hasattr(broker, "reset"):
-            broker.reset()
-            logger.info(f"Reset account: {account_id}")
+    result = sim_accounts_service.reset_sim_account(account_id, registry=reg)
+    if not result.reset:
+        return _render_accounts_view(
+            req,
+            error_message=result.reason,
+            status_code=result.status_code,
+        )
 
-    # 重定向到账户列表页面
     return RedirectResponse(url="/system/accounts", status_code=303)
 
 
@@ -597,31 +753,7 @@ def _get_sim_accounts_list(
     reg: BrokerRegistry | None, active_kind: str = "", active_id: str = ""
 ) -> Any:
     """获取模拟交易账户列表HTML"""
-    sim_accounts = []
-    if reg:
-        for info in reg.list_by_kind(BrokerKind.SIMULATION):
-            account_id = info.get("id")
-            if not account_id:
-                continue
-            broker = reg.get(BrokerKind.SIMULATION, account_id)
-            total = 0
-            principal = 0
-            if broker:
-                # SimulationBroker 使用 principal 和 total_assets 属性
-                principal = getattr(broker, "principal", 0)
-                total = getattr(broker, "total_assets", 0)
-
-            sim_accounts.append(
-                {
-                    "id": account_id,
-                    "name": info.get("name") or account_id,
-                    "kind": BrokerKind.SIMULATION.value,
-                    "status": info.get("status", False),
-                    "created_at": datetime.now().strftime("%Y-%m-%d"),
-                    "total": total,
-                    "principal": principal,
-                }
-            )
+    sim_accounts = _managed_accounts(reg, BrokerKind.SIMULATION)
 
     return Div(
         Div(
@@ -724,8 +856,26 @@ async def create_sim_account(req: Request) -> Any:
         return Div(f"创建失败：{str(e)}", cls="text-red-500 p-4")
 
 
+def _sim_account_capabilities(
+    kind: BrokerKind, account_id: str, broker: object | None
+) -> dict[str, Any]:
+    """Resolve simulation account reset support and deletion protection metadata."""
+    if kind != BrokerKind.SIMULATION:
+        return {
+            "supports_reset": False,
+            "delete_block_code": "",
+            "delete_block_reason": "",
+        }
+    blocker = sim_accounts_service.inspect_sim_account_deletion(account_id, broker=broker, store=db)
+    return {
+        "supports_reset": sim_accounts_service.supports_account_reset(broker),
+        "delete_block_code": blocker[0] if blocker is not None else "",
+        "delete_block_reason": blocker[1] if blocker is not None else "",
+    }
+
+
 def _managed_accounts(reg: BrokerRegistry | None, kind: BrokerKind) -> list[dict[str, Any]]:
-    """Collect balances for one account kind using its native accounting interface."""
+    """Collect balances and lifecycle capabilities for one account kind."""
     if not reg:
         return []
     accounts = []
@@ -749,6 +899,7 @@ def _managed_accounts(reg: BrokerRegistry | None, kind: BrokerKind) -> list[dict
                 "created_at": datetime.now().strftime("%Y-%m-%d"),
                 "total": total,
                 "principal": principal,
+                **_sim_account_capabilities(kind, str(account_id), broker),
             }
         )
     return accounts

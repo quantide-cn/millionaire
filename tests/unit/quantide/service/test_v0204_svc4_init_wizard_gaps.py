@@ -25,10 +25,8 @@ from quantide.service.init_wizard import InitWizardService, init_wizard
 
 
 @pytest.fixture(autouse=True)
-def _reset_init_wizard_singleton(db):
-    InitWizardService._instance = None
-    yield
-    InitWizardService._instance = None
+def _reset_init_wizard_singleton(db, monkeypatch):
+    monkeypatch.setattr(InitWizardService, "_instance", None)
 
 
 # ---------------------------------------------------------------------------
@@ -127,26 +125,20 @@ def test_save_state_logs_and_raises_on_failure(db, monkeypatch):
 
 def test_compute_history_start_date_with_valid_lookback(db):
     service = InitWizardService()
-    result = service._compute_history_start_date(
-        epoch=datetime.date(2020, 1, 1), years=2
-    )
+    result = service._compute_history_start_date(epoch=datetime.date(2020, 1, 1), years=2)
     assert isinstance(result, datetime.date)
 
 
 def test_compute_history_start_date_defaults_to_zero():
     service = InitWizardService()
-    result = service._compute_history_start_date(
-        epoch=datetime.date(2020, 1, 1), years=3
-    )
+    result = service._compute_history_start_date(epoch=datetime.date(2020, 1, 1), years=3)
     assert isinstance(result, datetime.date)
 
 
 def test_compute_history_start_date_zero_years_uses_one_floor():
     """years=0 with the floor=1 means it should compute roughly today-1y."""
     service = InitWizardService()
-    actual = service._compute_history_start_date(
-        epoch=datetime.date(2010, 1, 1), years=0
-    )
+    actual = service._compute_history_start_date(epoch=datetime.date(2010, 1, 1), years=0)
     # Should be roughly epoch-1y, but at minimum epoch.
     assert actual >= datetime.date(2010, 1, 1)
 
@@ -283,13 +275,15 @@ def test_get_completion_redirect_returns_default():
 def test_reset_initialization_clears_state(db):
     service = InitWizardService()
     # Seed a fully-initialized state.
-    service.save_state(AppState(
-        id=1,
-        init_step=10,
-        init_completed=True,
-        init_started_at=datetime.datetime(2024, 1, 1),
-        init_completed_at=datetime.datetime(2024, 1, 2),
-    ))
+    service.save_state(
+        AppState(
+            id=1,
+            init_step=10,
+            init_completed=True,
+            init_started_at=datetime.datetime(2024, 1, 1),
+            init_completed_at=datetime.datetime(2024, 1, 2),
+        )
+    )
     service.reset_initialization()
     state = service.get_state(force_refresh=True)
     # init_step should be reset; init_completed should be False.

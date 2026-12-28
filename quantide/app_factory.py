@@ -433,6 +433,9 @@ def _bootstrap_application_runtime(
     try:
         if data_home is None:
             return runtime, reg, ""
+        from quantide.service.provider_switch import recover_interrupted_switches
+
+        recover_interrupted_switches(data_home)
         init_data(data_home, init_db=False)
         runtime = RuntimeBootstrap().bootstrap()
         reg = runtime.registry

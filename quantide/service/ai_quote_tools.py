@@ -104,15 +104,10 @@ def checked_draft_summary(provider_id: str, cards: list[dict[str, Any]]) -> str:
         return ""
     last = cards[-1]
     checked = last.get("stage") == "wind_tunnel"
-    if not checked or not any(
-        card.get("stage") == "observation" and card.get("status") == "PASS" for card in cards
-    ):
-        return ""
     write = cards[-2] if checked and len(cards) > 1 else last
     fingerprint = write.get("source_hash")
     if (
-        not checked
-        or write.get("stage") != "mapping"
+        write.get("stage") != "mapping"
         or write.get("provider_id") != provider_id
         or not fingerprint
         or not (write.get("smoke_check") or {}).get("passed")
@@ -125,12 +120,21 @@ def checked_draft_summary(provider_id: str, cards: list[dict[str, Any]]) -> str:
     ):
         return ""
     try:
-        checked_source(draft_path(provider_id), fingerprint)
+        from quantide.service.quote_observation import report
+
+        path = draft_path(provider_id)
+        source = checked_source(path, fingerprint)
+        state = report(path, source)
     except (AIToolError, OSError, ValueError):
         return ""
-    return (
-        "已生成实时行情方案，离线格式校验通过，系统已自动安排一日观察。观察通过后仍需用户手动启用。"
-    )
+    if not state.get("run_id") or state.get("paused"):
+        return ""
+    return {
+        "SCHEDULED": "离线格式校验通过，系统已自动安排一日观察。观察通过后仍需手动启用。",
+        "OBSERVING": "离线格式校验通过，正在采样观察，尚未切换行情源。",
+        "WAITING": "已完成采样，等待日线比对，尚未切换行情源。",
+        "PASS": "一日观察已通过，请在数据源页面确认启用状态。",
+    }.get(str(state.get("status")), "")
 
 
 def _write(args: dict[str, Any]) -> dict[str, Any]:

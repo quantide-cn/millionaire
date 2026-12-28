@@ -137,9 +137,9 @@ def test_future_metadata_and_row_presence_fail_prefix_invariance(tmp_path: Path)
     """Future checks must cover non-numeric metadata and future-row presence."""
     plugin = _plugin(
         tmp_path,
-        'lambda panel: panel.select('
+        "lambda panel: panel.select("
         'pl.col("date").dt.epoch("d").max().over("asset").cast(pl.Float64)'
-        ').to_series()',
+        ").to_series()",
     )
     frame = _frame()
 
@@ -155,19 +155,21 @@ def test_future_metadata_and_row_presence_fail_prefix_invariance(tmp_path: Path)
     assert failed.first_difference.kind == "future_dependency"
 
 
-def test_stateful_global_cache_cannot_hide_future_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delayed", [False, True])
+def test_stateful_global_cache_cannot_hide_future_dependency(tmp_path: Path, delayed) -> None:
     plugin_path = tmp_path / "ai_plugin.py"
     plugin_path.write_text(
         textwrap.dedent(
-            """
+            f"""
             import polars as pl
             from quantide.factors.plugins import FactorPlugin
 
-            _STATE = {"mean": None}
+            _STATE = {{"mean": None}}
 
             def _compute(panel):
                 if _STATE["mean"] is None:
                     _STATE["mean"] = float(panel["close"].mean())
+                    {"return panel['close']" if delayed else ""}
                 return panel["close"] / _STATE["mean"]
 
             FACTOR_PLUGIN = FactorPlugin(
@@ -280,9 +282,7 @@ def test_warm_branch_streams_payloads_from_runtime_temp(tmp_path: Path, _payload
     assert list(_payload_dir.iterdir()) == []
 
 
-def test_budget_shortfall_keeps_the_factor_usable_end_to_end(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_budget_shortfall_keeps_the_factor_usable_end_to_end(tmp_path: Path, monkeypatch) -> None:
     """A correct factor blocked only by budget must stay selectable and saveable."""
     from quantide.service.process_runner import MEMORY, ProcessOutcome
 
@@ -362,8 +362,7 @@ def test_naive_30m_bars_audit_with_aware_cutoffs(tmp_path: Path) -> None:
         tmp_path, 'lambda panel: panel.select(pl.col("close").shift(1).over("asset")).to_series()'
     )
     bars = [
-        dt.datetime(2025, 1, 2, 10, 0) + dt.timedelta(minutes=30 * index)
-        for index in range(12)
+        dt.datetime(2025, 1, 2, 10, 0) + dt.timedelta(minutes=30 * index) for index in range(12)
     ]
     rows = []
     for asset in range(3):
@@ -381,12 +380,12 @@ def test_naive_30m_bars_audit_with_aware_cutoffs(tmp_path: Path) -> None:
                     "adjust": 1.0,
                 }
             )
-    frame = pl.DataFrame(rows).sort(["asset", "date"]).with_columns(
-        pl.col("date").cast(pl.Datetime("ms"))
+    frame = (
+        pl.DataFrame(rows)
+        .sort(["asset", "date"])
+        .with_columns(pl.col("date").cast(pl.Datetime("ms")))
     )
-    cutoffs = tuple(
-        bars[index].replace(tzinfo=ZoneInfo("Asia/Shanghai")) for index in (4, 6, 8)
-    )
+    cutoffs = tuple(bars[index].replace(tzinfo=ZoneInfo("Asia/Shanghai")) for index in (4, 6, 8))
 
     report = audit_factor_plugin(plugin, frame, cutoffs=cutoffs)
 

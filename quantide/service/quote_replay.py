@@ -67,10 +67,27 @@ def record(path: Path, state: Row, raw: bytes, received: dt.datetime) -> None:
     state.update(frames=count + 1, frame_bytes=size, frame_digest=_chain(previous, entry))
 
 
-def _frames(path: Path, state: Row) -> Iterator[tuple[dt.datetime, bytes]]:
+def recover_capture(path: Path, state: Row) -> None:
+    """Discard only an uncommitted append after validating the committed prefix."""
+    if not state.get("frames") or state.get("status") != "OBSERVING":
+        return
+    target = _file(path)
+    committed = state["frame_bytes"]
+    if target.stat().st_size == committed:
+        return
+    for _ in _frames(path, state, allow_tail=True):
+        pass
+    with target.open("r+b") as stream:
+        stream.truncate(committed)
+
+
+def _frames(
+    path: Path, state: Row, *, allow_tail: bool = False
+) -> Iterator[tuple[dt.datetime, bytes]]:
     target = _file(path)
     size = target.stat().st_size
-    if not 0 < size <= _MAX_BYTES or size != state.get("frame_bytes"):
+    committed = state.get("frame_bytes", 0)
+    if not 0 < committed <= size <= _MAX_BYTES or (size != committed and not allow_tail):
         raise QuoteError(_INVALID)
     chain = _seed(path, state)
     with target.open("rb") as stream:
@@ -84,7 +101,7 @@ def _frames(path: Path, state: Row) -> Iterator[tuple[dt.datetime, bytes]]:
                 raise QuoteError(_INVALID)
             chain = _chain(chain, header + raw)
             yield dt.datetime.fromisoformat(header[:-4].decode("ascii")), raw
-        if stream.read(1) or chain != state.get("frame_digest"):
+        if stream.tell() != committed or chain != state.get("frame_digest"):
             raise QuoteError(_INVALID)
 
 
@@ -189,6 +206,20 @@ class Repair:
             raise QuoteError("未修改解析方案。仅修改自造样例不能修复真实报文。")
         return candidate
 
+    def _partial_repair(self, replayed: Row) -> bool:
+        """Permit re-observation only, never turn incomplete evidence into a PASS."""
+        reviews = replayed["asset_reviews"]
+        missing = set(replayed["unverified"])
+        # No symbol lost by this repair may be hidden as a missing reference.
+        return (
+            bool(missing)
+            and missing.issubset(self.state.get("unverified") or {})
+            and set(reviews) == set(self.references)
+            and not replayed["differences"]
+            and len(reviews) >= len(self.state["symbols"]) * quote_day.MIN_SAMPLE_PASS_RATIO
+            and all(not quote_day.coverage_issue(v) for v in replayed["assets"].values())
+        )
+
     def check(self, path: Path, plan: Row, cancel: threading.Event | None) -> str:
         if (
             path != self.path
@@ -206,6 +237,11 @@ class Repair:
             if status == "FAIL":
                 raise QuoteError(
                     "回放仍不一致：" + "；".join(quote_day.difference_lines(replayed)[:3])
+                )
+            if status == "WAITING" and self._partial_repair(replayed):
+                return (
+                    f"已回放 {len(self.frames)} 批，{len(self.references)} 只可核实证券均已匹配。"
+                    f"另有 {len(replayed['unverified'])} 只缺少日线依据，仍须重新观察，不能切换。"
                 )
             if status != "PASS":
                 raise QuoteError("回放证据不足：" + message)

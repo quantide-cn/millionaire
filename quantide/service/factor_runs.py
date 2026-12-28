@@ -30,6 +30,7 @@ INTERRUPTED = "interrupted"
 SUPERSEDED = "superseded"
 ACTIVE = (PENDING, RUNNING)
 TERMINAL = (SUCCEEDED, FAILED, INSUFFICIENT, CANCELLED, INTERRUPTED, SUPERSEDED)
+_TRACKING_SCOPES = ("factor", "group")
 
 
 @dataclass(frozen=True)
@@ -100,9 +101,63 @@ class FactorRun:
         }
 
 
+def _canonical_json(payload: Any) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def idempotency_key(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return hashlib.sha256(_canonical_json(payload).encode()).hexdigest()
+
+
+def _tracking_scope(factors: tuple[str, ...]) -> str:
+    return "group" if len(factors) > 1 else "factor"
+
+
+def _json_dict(raw: Any) -> dict[str, Any]:
+    parsed = json.loads(raw or "{}")
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _tracking_key(
+    factors: tuple[str, ...],
+    lookback: str,
+    profiles: dict[str, int],
+    sources: Any,
+    *,
+    force: bool,
+) -> str:
+    return idempotency_key(
+        {
+            "factors": factors,
+            "lookback": lookback,
+            "profiles": {factor: int(profiles.get(factor, 0)) for factor in factors},
+            "sources": sources,
+            "force": bool(force),
+        }
+    )
+
+
+def _remainder_key(
+    row: sqlite3.Row,
+    remaining: tuple[str, ...],
+    profiles: dict[str, int],
+    *,
+    force: bool,
+) -> str:
+    raw_sources = str(row["source_versions"] or "")
+    if raw_sources:
+        return _tracking_key(
+            remaining, str(row["lookback"]), profiles, json.loads(raw_sources), force=force
+        )
+    return idempotency_key(
+        {
+            "parent_key": str(row["idempotency_key"]),
+            "factors": remaining,
+            "lookback": str(row["lookback"]),
+            "profiles": profiles,
+            "force": force,
+        }
+    )
 
 
 class RunFence:
@@ -187,6 +242,7 @@ class FactorRunStore:
                     attempt INTEGER NOT NULL DEFAULT 0,
                     source_revision INTEGER NOT NULL DEFAULT 0,
                     profile_revisions TEXT NOT NULL DEFAULT '{}',
+                    source_versions TEXT NOT NULL DEFAULT '',
                     payload TEXT NOT NULL DEFAULT '{}',
                     result TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
@@ -208,6 +264,7 @@ class FactorRunStore:
             for name, definition in (
                 ("payload", "TEXT NOT NULL DEFAULT '{}'"),
                 ("result", "TEXT NOT NULL DEFAULT ''"),
+                ("source_versions", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE factor_runs ADD COLUMN {name} {definition}")
@@ -236,6 +293,49 @@ class FactorRunStore:
             cancel_requested=bool(row["cancel_requested"]),
         )
 
+    @staticmethod
+    def _has_active_key(connection: sqlite3.Connection, key: str) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM factor_runs WHERE status IN (?, ?) "
+            "AND cancel_requested = 0 AND idempotency_key = ?",
+            (*ACTIVE, key),
+        ).fetchone()
+        return row is not None
+
+    def _preserve_remainder(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        remaining: tuple[str, ...],
+    ) -> None:
+        payload = _json_dict(row["payload"])
+        force = bool(payload.get("force", True))
+        lookback = str(row["lookback"])
+        source_revision = int(row["source_revision"])
+        if not force:
+            remaining = self._uncovered_factors(connection, remaining, source_revision, lookback)
+            if not remaining:
+                return
+        source_profiles = _json_dict(row["profile_revisions"])
+        profiles = {factor: int(source_profiles.get(factor, 0)) for factor in remaining}
+        key = _remainder_key(row, remaining, profiles, force=force)
+        if self._has_active_key(connection, key):
+            return
+        row_scope = str(row["scope"])
+        scope = _tracking_scope(remaining) if row_scope in _TRACKING_SCOPES else row_scope
+        self._insert(
+            connection,
+            remaining,
+            key,
+            lookback,
+            source_revision,
+            profiles,
+            str(row["created_at"]),
+            scope=scope,
+            payload=payload,
+            source_versions=str(row["source_versions"] or ""),
+        )
+
     def _supersede(
         self,
         connection: sqlite3.Connection,
@@ -246,25 +346,31 @@ class FactorRunStore:
         scope: str,
     ) -> None:
         active_rows = connection.execute(
-            "SELECT run_id, scope, factor_ids, source_revision "
-            "FROM factor_runs WHERE status IN (?, ?)",
+            "SELECT run_id, idempotency_key, scope, factor_ids, lookback, "
+            "source_revision, profile_revisions, source_versions, payload, created_at "
+            "FROM factor_runs WHERE status IN (?, ?) AND cancel_requested = 0",
             ACTIVE,
         ).fetchall()
-        tracking_scopes = {"factor", "group"}
+        incoming = set(factors)
         for row in active_rows:
-            same_scope = row["scope"] == scope or (
-                row["scope"] in tracking_scopes and scope in tracking_scopes
+            row_scope = str(row["scope"])
+            same_scope = row_scope == scope or (
+                row_scope in _TRACKING_SCOPES and scope in _TRACKING_SCOPES
             )
-            existing = set(json.loads(row["factor_ids"]))
+            existing = {str(factor) for factor in json.loads(row["factor_ids"])}
             if (
-                same_scope
-                and existing.intersection(factors)
-                and int(row["source_revision"]) <= source_revision
+                not same_scope
+                or not existing.intersection(incoming)
+                or int(row["source_revision"]) > source_revision
             ):
-                connection.execute(
-                    "UPDATE factor_runs SET status = ?, finished_at = ? WHERE run_id = ?",
-                    (SUPERSEDED, stamp, row["run_id"]),
-                )
+                continue
+            connection.execute(
+                "UPDATE factor_runs SET status = ?, finished_at = ? WHERE run_id = ?",
+                (SUPERSEDED, stamp, row["run_id"]),
+            )
+            remaining = tuple(sorted(existing - incoming))
+            if remaining:
+                self._preserve_remainder(connection, row, remaining)
 
     @staticmethod
     def _insert(
@@ -278,21 +384,23 @@ class FactorRunStore:
         *,
         scope: str = "",
         payload: dict[str, Any] | None = None,
+        source_versions: str = "",
     ) -> str:
         run_id = uuid.uuid4().hex
         connection.execute(
             "INSERT INTO factor_runs (run_id, idempotency_key, scope, factor_ids, "
-            "lookback, status, source_revision, profile_revisions, payload, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lookback, status, source_revision, profile_revisions, source_versions, "
+            "payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 key,
-                scope or ("group" if len(factors) > 1 else "factor"),
+                scope or _tracking_scope(factors),
                 json.dumps(list(factors)),
                 lookback,
                 PENDING,
                 source_revision,
                 json.dumps(profile_revisions),
+                source_versions,
                 json.dumps(payload or {}),
                 stamp,
             ),
@@ -314,38 +422,32 @@ class FactorRunStore:
         """Queue one tracking run.
 
         ``force=True`` preserves an explicit recompute.  ``force=False`` is the
-        automatic/resume path: it never disturbs an active run over the same
-        factors at the same source revision, and the executor may skip factors
-        whose stored snapshot is already current.
+        automatic/resume path: it never disturbs an active explicit run over
+        the same factors at the same source revision, while still queueing any
+        uncovered factors and letting the executor skip current snapshots.
         """
         with self._fence():
-            factors = tuple(sorted(set(factor_ids)))[: budget.max_factors]
+            factors = tuple(sorted(set(factor_ids)))
             if not factors:
                 return []
-            key = idempotency_key(
-                {
-                    "factors": factors,
-                    "lookback": lookback,
-                    "profiles": {factor: profile_revisions.get(factor, 0) for factor in factors},
-                    "sources": source_versions,
-                    "force": bool(force),
-                }
-            )
             stamp = (now or market_now()).isoformat()
             with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                active = connection.execute(
-                    "SELECT run_id FROM factor_runs WHERE status IN (?, ?) AND idempotency_key = ?",
-                    (*ACTIVE, key),
-                ).fetchone()
-                if active:
+                if not force:
+                    factors = self._uncovered_factors(
+                        connection, factors, source_revision, lookback
+                    )
+                factors = factors[: budget.max_factors]
+                if not factors:
                     connection.commit()
                     return []
-                if not force and self._active_overlap(
-                    connection, factors, source_revision, lookback
-                ):
-                    # An automatic refresh must not cancel an explicit recompute
-                    # (or any other active run already covering these inputs).
+                profile_revisions = {
+                    factor: int(profile_revisions.get(factor, 0)) for factor in factors
+                }
+                key = _tracking_key(
+                    factors, lookback, profile_revisions, source_versions, force=force
+                )
+                if self._has_active_key(connection, key):
                     connection.commit()
                     return []
                 self._supersede(
@@ -353,7 +455,7 @@ class FactorRunStore:
                     factors,
                     source_revision,
                     stamp,
-                    scope="group" if len(factors) > 1 else "factor",
+                    scope=_tracking_scope(factors),
                 )
                 run_id = self._insert(
                     connection,
@@ -364,40 +466,36 @@ class FactorRunStore:
                     profile_revisions,
                     stamp,
                     payload={"force": bool(force)},
+                    source_versions=_canonical_json(source_versions),
                 )
                 connection.commit()
             return [run_id]
 
     @staticmethod
-    def _active_overlap(
+    def _uncovered_factors(
         connection: sqlite3.Connection,
         factors: tuple[str, ...],
         source_revision: int,
         lookback: str,
-    ) -> bool:
-        """Whether an explicit recompute already covers these inputs.
+    ) -> tuple[str, ...]:
+        """Filter out factors already covered by an active explicit recompute.
 
         Automatic runs must not supersede a user-initiated recompute for the
-        same source revision; the explicit run keeps running and the caller
-        can retry its automatic follow-up later.
+        same source revision; those factors stay on the explicit run while any
+        uncovered factors in the automatic request are still queued.
         """
         rows = connection.execute(
             "SELECT factor_ids, lookback, source_revision, payload FROM factor_runs "
-            "WHERE status IN (?, ?) AND scope IN (?, ?)",
-            (*ACTIVE, "factor", "group"),
+            "WHERE status IN (?, ?) AND cancel_requested = 0 AND scope IN (?, ?)",
+            (*ACTIVE, *_TRACKING_SCOPES),
         ).fetchall()
-        targets = set(factors)
+        covered: set[str] = set()
         for row in rows:
-            if row["lookback"] != lookback:
+            if row["lookback"] != lookback or int(row["source_revision"]) < source_revision:
                 continue
-            if int(row["source_revision"]) < source_revision:
-                continue
-            payload = json.loads(row["payload"] or "{}")
-            if not bool(payload.get("force", True)):
-                continue
-            if targets.intersection(json.loads(row["factor_ids"])):
-                return True
-        return False
+            if bool(_json_dict(row["payload"]).get("force", True)):
+                covered.update(str(factor) for factor in json.loads(row["factor_ids"]))
+        return tuple(factor for factor in factors if factor not in covered)
 
     def enqueue_task(
         self,
@@ -500,7 +598,9 @@ class FactorRunStore:
                 row = connection.execute(
                     "SELECT * FROM factor_runs WHERE status = ?"
                     + scope_clause
-                    + " ORDER BY created_at, run_id LIMIT 1",
+                    + " ORDER BY CASE WHEN json_valid(payload) "
+                    "AND json_extract(payload, '$.force') = 0 "
+                    "THEN 1 ELSE 0 END, created_at, run_id LIMIT 1",
                     parameters,
                 ).fetchone()
                 if row is not None and int(row["attempt"]) >= budget.max_attempts:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 from _thread import RLock
+from collections.abc import Iterable
 from typing import Any, Protocol
 
 from quantide.service.runtime_models import BacktestRun, StrategyRuntime
@@ -36,6 +37,64 @@ class _RiskHost(Protocol):
         blocked: bool,
         action_href: str = "",
     ) -> None: ...
+
+
+def _strategy_attachment(
+    runtimes: Iterable[StrategyRuntime], portfolio_id: str
+) -> tuple[str, str] | None:
+    """Return running or attached status for in-memory strategy runtimes."""
+    attached: tuple[str, str] | None = None
+    for item in runtimes:
+        if item.portfolio_id != portfolio_id or item.mode == "backtest":
+            continue
+        label = item.strategy_name or item.runtime_id
+        if item.status in {"running", "stopping"} or (
+            item.thread is not None and item.thread.is_alive()
+        ):
+            return ("running", f"账户有正在运行的策略（{label}），请先停止策略")
+        if attached is None:
+            attached = ("attached", f"账户已关联策略运行时（{label}），为避免数据丢失拒绝删除")
+    return attached
+
+
+def _spec_attachment(specs: Iterable[dict[str, Any]], portfolio_id: str) -> tuple[str, str] | None:
+    """Return running or attached status for persisted runtime specifications."""
+    attached: tuple[str, str] | None = None
+    for spec in specs:
+        if (
+            str(spec.get("portfolio_id") or "") != portfolio_id
+            or str(spec.get("mode") or "") == "backtest"
+        ):
+            continue
+        label = str(spec.get("strategy_name") or spec.get("runtime_id") or portfolio_id)
+        if str(spec.get("status") or "").lower() in {"running", "stopping"}:
+            return ("running", f"账户有正在运行的策略（{label}），请先停止策略")
+        if attached is None:
+            attached = (
+                "attached",
+                f"账户已关联持久化策略配置（{label}），为避免数据丢失拒绝删除",
+            )
+    return attached
+
+
+def _account_state_attachment(
+    account_runtimes: dict[str, StrategyRuntime],
+    blocked_accounts: dict[str, dict[str, Any]],
+    portfolio_id: str,
+) -> tuple[str, str] | None:
+    """Return running or risk-blocked status for account-level entries."""
+    blocked: tuple[str, str] | None = None
+    for item in account_runtimes.values():
+        if item.portfolio_id != portfolio_id or item.mode == "backtest":
+            continue
+        if item.status in {"running", "stopping"}:
+            return ("running", "账户正在运行中，无法删除")
+        if item.status == "blocked":
+            blocked = ("attached", "账户处于风控封锁状态，无法删除")
+    for key in (f"paper:{portfolio_id}", f"sim:{portfolio_id}"):
+        if key in blocked_accounts:
+            return ("attached", "账户处于风控封锁状态，无法删除")
+    return blocked
 
 
 def _unblock_account_strategies(account_runtime_id: str, self: _RiskHost) -> None:
@@ -273,3 +332,29 @@ class RuntimeRiskControls:
         """按 runtime_id 获取运行时实例。"""
         with self._lock:
             return self._strategy_runtimes.get(runtime_id)
+
+    def account_attachment_status(self: _RiskHost, portfolio_id: str) -> tuple[str, str] | None:
+        """Return ``(code, reason)`` if ``portfolio_id`` is running, attached or blocked."""
+        with self._lock:
+            candidates = (
+                _strategy_attachment(self._strategy_runtimes.values(), portfolio_id),
+                _spec_attachment(self._runtime_specs.values(), portfolio_id),
+                _account_state_attachment(
+                    self._account_runtimes, self._blocked_accounts, portfolio_id
+                ),
+            )
+        for item in candidates:
+            if item is not None and item[0] == "running":
+                return item
+        for item in candidates:
+            if item is not None:
+                return item
+        return None
+
+    def remove_idle_account_runtime(self: _RiskHost, portfolio_id: str) -> None:
+        """Remove idle account-level runtime rows after a clean account is deleted."""
+        with self._lock:
+            for key in (f"paper:{portfolio_id}", f"sim:{portfolio_id}"):
+                runtime = self._account_runtimes.get(key)
+                if runtime is not None and not runtime.strategy_id and runtime.status == "idle":
+                    del self._account_runtimes[key]

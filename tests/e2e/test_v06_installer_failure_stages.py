@@ -256,7 +256,16 @@ case " $* " in
       */current/*) exit "${STOP_CURRENT_EXIT:-${STOP_EXIT:-0}}";;
     esac
     exit "${STOP_EXIT:-0}";;
-  *" service start "*) exit "${START_EXIT:-0}";;
+  *" service install "*)
+    case "$0" in
+      */versions/old/*) exit "${OLD_INSTALL_EXIT:-0}";;
+    esac
+    exit 0;;
+  *" service start "*)
+    case "$0" in
+      */current/*) exit "${NEW_START_EXIT:-${START_EXIT:-0}}";;
+    esac
+    exit "${START_EXIT:-0}";;
   *wait-for-service.py*) exit "${WAIT_EXIT:-0}";;
   *" -c "*)
     case "$*" in
@@ -669,3 +678,31 @@ def test_activation_failure_with_failed_stop_is_not_reported_as_stopped(tmp_path
     # The old program was never restarted against the migrated database.
     assert "/versions/old/millionaire service start" not in calls
     assert _user_version(database) == 2
+
+
+def test_activation_failure_reregisters_service_and_controller(tmp_path: Path) -> None:
+    archive, root, old, database, log, env = _install(tmp_path, NEW_START_EXIT="1")
+    before = database.read_bytes()
+    result = _run(archive, env, tmp_path)
+    assert result.returncode != 0
+    assert (root / "current").resolve() == old
+    assert database.read_bytes() == before
+    calls = log.read_text()
+    assert calls.index("service uninstall") < calls.index(
+        "/versions/old/millionaire service install"
+    )
+    assert (
+        calls.index("/versions/old/millionaire service install")
+        < calls.index("/versions/old/millionaire service start")
+        < calls.index("/versions/old/millionaire control --install")
+    )
+
+
+def test_failed_reregistration_never_claims_restart(tmp_path: Path) -> None:
+    archive, root, old, _, log, env = _install(tmp_path, NEW_START_EXIT="1", OLD_INSTALL_EXIT="1")
+    result = _run(archive, env, tmp_path)
+    assert result.returncode != 0
+    assert (root / "current").resolve() == old
+    assert "previous service registration failed" in result.stderr
+    assert "previous service was restarted" not in result.stderr
+    assert "/versions/old/millionaire service start" not in log.read_text()

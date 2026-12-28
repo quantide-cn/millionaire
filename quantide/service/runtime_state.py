@@ -700,6 +700,11 @@ class RuntimeStatePersistence:
         with self._lock:
             self._strategy_runtimes[runtime.runtime_id] = runtime
             if not persist:
+                # Publish running before the worker can report a terminal state.
+                existing = self._runtime_specs.get(runtime.runtime_id)
+                if existing is not None:
+                    existing.pop("error", None)
+                    self._mark_runtime_status(runtime.runtime_id, status="running")
                 return
             spec: dict[str, Any] = {
                 "runtime_id": runtime.runtime_id,

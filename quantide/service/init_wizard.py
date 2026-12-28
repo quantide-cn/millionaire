@@ -133,6 +133,15 @@ class InitWizardService:
         """Discard cached state after the app database is rebound."""
         self._state = None
 
+    def _read_persisted_state(self) -> AppState | None:
+        """从数据库读取持久化应用状态；仅在记录不存在时返回 None。"""
+        self._ensure_db()
+        rows = db["app_state"].rows_where("id = ?", (1,), limit=1)
+        row = next(iter(rows), None)
+        if row is None:
+            return None
+        return AppState.from_dict(dict(row))
+
     def get_state(self, force_refresh: bool = False) -> AppState:
         """获取当前应用状态
 
@@ -148,12 +157,14 @@ class InitWizardService:
             return self._state
 
         try:
-            row = db["app_state"].get(1)
-            if row:
-                self._state = AppState.from_dict(dict(row))
-                return self._state
+            state = self._read_persisted_state()
         except Exception as e:
             logger.warning(f"读取应用状态失败: {e}")
+            raise
+
+        if state is not None:
+            self._state = state
+            return self._state
 
         self._state = self._build_default_state()
         return self._state
@@ -166,20 +177,18 @@ class InitWizardService:
         """
         self._ensure_db()
 
-        if state is not None:
-            self._state = state
-
-        if self._state is None:
-            self._state = AppState()
-
-        self._state.updated_at = datetime.datetime.now()
+        previous_state = self._state
+        target_state = state if state is not None else (self._state or AppState())
+        target_state.updated_at = datetime.datetime.now()
 
         try:
-            db["app_state"].upsert(self._state.to_dict(), pk=AppState.__pk__)
+            db["app_state"].upsert(target_state.to_dict(), pk=AppState.__pk__)
             # 强制提交，确保其他连接能看到更新
             db.conn.commit()
+            self._state = target_state
             logger.info("应用状态已保存")
         except Exception as e:
+            self._state = previous_state
             logger.error(f"保存应用状态失败: {e}")
             raise
 
@@ -194,13 +203,9 @@ class InitWizardService:
 
     def is_first_install(self) -> bool:
         """Decide public wizard access from durable facts, not the current step or UI cache."""
-        self._ensure_db()
-        # Do not use get_state(): its display fallback treats I/O errors as a fresh profile.
-        rows = db["app_state"].rows_where("id = ?", (1,), limit=1)
-        row = next(iter(rows), None)
-        if row is None:
+        state = self._read_persisted_state()
+        if state is None:
             return True
-        state = AppState.from_dict(dict(row))
         return not state.init_completed and state.init_completed_at is None
 
     def get_feature_status(self) -> dict[str, bool]:

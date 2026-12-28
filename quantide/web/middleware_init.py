@@ -3,6 +3,7 @@
 在请求处理前检查应用是否已完成初始化，如果未完成则重定向到初始化向导。
 """
 
+import logging
 from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -10,6 +11,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from quantide.service.init_wizard import init_wizard
+
+logger = logging.getLogger(__name__)
 
 
 class InitCheckMiddleware(BaseHTTPMiddleware):
@@ -29,20 +32,31 @@ class InitCheckMiddleware(BaseHTTPMiddleware):
         "/api/health",
     ]
 
+    _BYPASS_INIT_CHECK_PATHS: tuple[str, ...] = (
+        "/static",
+        "/api/health",
+    )
+
     async def dispatch(
         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         """处理请求"""
         path = request.url.path
+        if path == "/auth/login" or any(
+            path.startswith(prefix) for prefix in self._BYPASS_INIT_CHECK_PATHS
+        ):
+            return await call_next(request)
+
         force = str(request.query_params.get("force", "false")).lower() == "true"
 
-        initialized = False
         try:
             initialized = init_wizard.is_initialized()
         except Exception as e:
-            import logging
-
-            logging.getLogger(__name__).warning(f"初始化状态检查失败: {e}, 允许继续访问")
+            logger.warning(f"初始化状态检查失败: {e}")
+            return JSONResponse(
+                {"error": "初始化状态暂时无法读取，请稍后重试"},
+                status_code=503,
+            )
 
         if (
             initialized
@@ -56,9 +70,8 @@ class InitCheckMiddleware(BaseHTTPMiddleware):
                 {"error": "应用已初始化，如需重配请使用 force=true"}, status_code=403
             )
 
-        if path == "/auth/login" or any(path.startswith(allowed) for allowed in self.ALLOWED_PATHS):
-            response = await call_next(request)
-            return response
+        if any(path.startswith(allowed) for allowed in self.ALLOWED_PATHS):
+            return await call_next(request)
 
         if not initialized:
             if request.method == "GET":
@@ -68,8 +81,7 @@ class InitCheckMiddleware(BaseHTTPMiddleware):
                 status_code=503,
             )
 
-        response = await call_next(request)
-        return response
+        return await call_next(request)
 
 
 def check_init_redirect() -> RedirectResponse | None:

@@ -257,6 +257,7 @@ def test_30m_wind_tunnel_never_fails_a_builtin(factor_id: str) -> None:
 
 def test_builtin_replay_requires_identity_and_worker_source_hash():
     from dataclasses import replace
+
     from quantide.audit.plugin_factor import _replay_plugin
     from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
     from quantide.factors.plugin_worker import _load_verified
@@ -269,3 +270,16 @@ def test_builtin_replay_requires_identity_and_worker_source_hash():
     for key, fingerprint in ((locator, "bad"), (locator, ""), ("builtin:unknown", "bad")):
         with pytest.raises(plugins.PluginContractError):
             _load_verified(key, fingerprint)
+
+
+def test_minute_panel_combines_native_and_user_features_on_same_keys(tmp_path):
+    from quantide.factors.registry import compute_feature_panel
+
+    _write(tmp_path, "extra.py", _user_plugin("extra", "30m"))
+    bars = _bars_30m().with_columns(pl.col("dt").cast(pl.Datetime("us"))).reverse()
+    panel = compute_feature_panel(
+        bars, ["m30_open_return", "extra"], strict_plugins=True, interval="30m"
+    )
+    assert panel["dt"].to_list() == bars["dt"].to_list()
+    assert panel["extra"].to_list() == pytest.approx(bars["close"].to_list())
+    assert panel["m30_open_return"][-1] == pytest.approx(0.01)

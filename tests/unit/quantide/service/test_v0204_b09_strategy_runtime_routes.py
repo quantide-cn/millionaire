@@ -18,7 +18,6 @@ import pytest
 
 from quantide.service.strategy_runtime import (
     StrategyRuntime,
-    StrategyRuntimeManager,
     strategy_runtime_manager,
 )
 
@@ -95,7 +94,8 @@ def _install_fake_thread(monkeypatch) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch):
+@pytest.mark.parametrize("fail_immediately", [False, True])
+def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch, fail_immediately):
     """start_strategy_runtime marks spec running and invokes _start_from_spec.
 
     Covers L363-L399 happy path (no block, spec exists, account unblocked).
@@ -123,6 +123,25 @@ def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch):
         "principal": 10000.0,
         "interval": "1m",
     }
+    manager = strategy_runtime_manager
+    if fail_immediately:
+        import json
+
+        from quantide.service.strategy_tasks import strategy_task_manager
+
+        detached = MagicMock()
+        monkeypatch.setattr(strategy_task_manager, "detach", detached)
+        monkeypatch.setattr(
+            manager, "_prepare_session", MagicMock(side_effect=ValueError("bad session"))
+        )
+        monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.target(*thread.args))
+        runtime = manager.start_strategy_runtime("paper:p1:s1")
+        assert runtime.status == "failed"
+        assert runtime.error == "bad session"
+        saved = json.loads(manager._state_file().read_text())["strategy_runtimes"][0]
+        assert saved["status"] == "failed" and saved["error"] == runtime.error
+        detached.assert_called_once_with(runtime.runtime_id)
+        return
     runtime = strategy_runtime_manager.start_strategy_runtime("paper:p1:s1")
     assert runtime.status == "running"
     assert runtime.runtime_id == "paper:p1:s1"
@@ -131,8 +150,7 @@ def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch):
 
 
 def test_start_strategy_runtime_blocked_account_raises(monkeypatch):
-    """When the account is blocked, start_strategy_runtime records a risk
-    event and raises RuntimeError. Covers L382-L396."""
+    """Verify blocked accounts generate a risk event and fail to start."""
     strategy_runtime_manager._runtime_specs["paper:p1:s2"] = {
         "runtime_id": "paper:p1:s2",
         "mode": "paper",
@@ -199,8 +217,7 @@ def test_stop_strategy_runtime_raises_for_missing_runtime():
 
 
 def test_block_and_unblock_account_round_trip_with_strategy_runtime():
-    """block_account marks related strategy runtime blocked + records spec
-    block_scope; unblock_account restores runtime to stopped and clears scope.
+    """Verify account blocking and unblocking persist the correct scope.
 
     Covers L401-L456 including spec block_scope/account branch (L416-L418,
     L442-L447) that the existing b06 suite did not exercise with a spec.
@@ -242,8 +259,7 @@ def test_block_and_unblock_account_round_trip_with_strategy_runtime():
 
 
 def test_block_and_unblock_strategy_round_trip_with_spec():
-    """block_strategy marks spec blocked with block_scope=strategy;
-    unblock_strategy restores spec to stopped and clears block metadata.
+    """Verify unblocking restores stopped status and clears strategy blocks.
 
     Covers L458-L508 including spec block_scope=strategy branch (L469-L473,
     L495-L499) with persisted spec data.
@@ -275,3 +291,19 @@ def test_block_and_unblock_strategy_round_trip_with_spec():
     assert spec["status"] == "stopped"
     assert "block_scope" not in spec
     assert "block_reason" not in spec
+
+
+def test_old_worker_cannot_fail_or_detach_new_instance(monkeypatch):
+    from quantide.service.strategy_tasks import strategy_task_manager
+
+    manager = strategy_runtime_manager
+    old, current = _make_runtime(), _make_runtime()
+    manager._strategy_runtimes[current.runtime_id] = current
+    manager._runtime_specs[current.runtime_id] = {"status": "running"}
+    detached = MagicMock()
+    monkeypatch.setattr(strategy_task_manager, "detach", detached)
+    manager._mark_runtime_failed(old, RuntimeError("late failure"))
+    manager._finish_session(old)
+    assert manager._runtime_specs[current.runtime_id] == {"status": "running"}
+    assert current.status == "running"
+    detached.assert_not_called()

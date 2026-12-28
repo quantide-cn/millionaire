@@ -6,7 +6,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from quantide.web.pages.accounts import LiveAccountCard, SimAccountCard
+from quantide.web.pages import accounts as accounts_mod
+from quantide.web.pages.accounts import (
+    LiveAccountCard,
+    SimAccountCard,
+    _get_market_data,
+    _get_registry,
+    accounts_index,
+    accounts_list,
+    create_sim_account,
+    delete_all_sim_accounts,
+    delete_live_account,
+    delete_sim_account,
+    refresh_live_account,
+    reset_sim_account,
+)
 
 
 def test_live_account_card_connected_active():
@@ -78,10 +92,6 @@ def test_sim_account_card_loss():
 # ---------------------------------------------------------------------------
 
 
-from quantide.web.pages import accounts as accounts_mod
-from quantide.web.pages.accounts import accounts_list, accounts_index
-
-
 def _req_with_session(scope=None):
     """Build a fake request with session + scope."""
     req = MagicMock()
@@ -119,17 +129,23 @@ def test_accounts_list_with_registry_empty():
 def test_accounts_list_with_sim_accounts():
     """[AC-NFR1101-01] When registry has SIM accounts, includes them."""
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(side_effect=lambda kind: [
-        {"id": "s1", "name": "S1", "kind": "sim", "status": True}
-    ] if kind.value == "sim" else [])
+    fake_reg.list_by_kind = MagicMock(
+        side_effect=lambda kind: (
+            [{"id": "s1", "name": "S1", "kind": "sim", "status": True}]
+            if kind.value == "sim"
+            else []
+        )
+    )
     fake_broker = MagicMock()
     fake_broker.principal = 100000
     fake_broker.total_assets = 120000
     fake_reg.get = MagicMock(return_value=fake_broker)
-    req = _req_with_session(scope={
-        "session": {"active_account_kind": "sim", "active_account_id": "s1"},
-        "registry": fake_reg,
-    })
+    req = _req_with_session(
+        scope={
+            "session": {"active_account_kind": "sim", "active_account_id": "s1"},
+            "registry": fake_reg,
+        }
+    )
     out = accounts_list(req)
     assert out is not None
 
@@ -137,19 +153,25 @@ def test_accounts_list_with_sim_accounts():
 def test_accounts_list_with_qmt_accounts():
     """[AC-NFR1101-01] When registry has QMT accounts, includes them."""
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(side_effect=lambda kind: [
-        {"id": "q1", "name": "Q1", "kind": "qmt", "status": True}
-    ] if kind.value == "qmt" else [])
+    fake_reg.list_by_kind = MagicMock(
+        side_effect=lambda kind: (
+            [{"id": "q1", "name": "Q1", "kind": "qmt", "status": True}]
+            if kind.value == "qmt"
+            else []
+        )
+    )
     fake_broker = MagicMock()
     fake_asset = MagicMock()
     fake_asset.total = 100
     fake_asset.principal = 80
     fake_broker.asset = fake_asset
     fake_reg.get = MagicMock(return_value=fake_broker)
-    req = _req_with_session(scope={
-        "session": {},
-        "registry": fake_reg,
-    })
+    req = _req_with_session(
+        scope={
+            "session": {},
+            "registry": fake_reg,
+        }
+    )
     out = accounts_list(req)
     assert out is not None
 
@@ -168,9 +190,13 @@ def test_accounts_list_with_create_sim_modal_param():
 def test_accounts_list_qmt_no_asset():
     """[AC-NFR1101-01] When QMT broker has no asset, total/principal default to 0."""
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(side_effect=lambda kind: [
-        {"id": "q1", "name": "Q1", "kind": "qmt", "status": True}
-    ] if kind.value == "qmt" else [])
+    fake_reg.list_by_kind = MagicMock(
+        side_effect=lambda kind: (
+            [{"id": "q1", "name": "Q1", "kind": "qmt", "status": True}]
+            if kind.value == "qmt"
+            else []
+        )
+    )
     fake_broker = MagicMock(spec=[])  # no asset attr
     fake_reg.get = MagicMock(return_value=fake_broker)
     req = _req_with_session(scope={"session": {}, "registry": fake_reg})
@@ -181,10 +207,16 @@ def test_accounts_list_qmt_no_asset():
 def test_accounts_list_skips_empty_account_id():
     """[AC-NFR1101-01] When account_id is '', skip."""
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(side_effect=lambda kind: [
-        {"id": "", "name": "Empty", "kind": "qmt"},
-        {"id": "q1", "name": "Q1", "kind": "qmt"},
-    ] if kind.value == "qmt" else [])
+    fake_reg.list_by_kind = MagicMock(
+        side_effect=lambda kind: (
+            [
+                {"id": "", "name": "Empty", "kind": "qmt"},
+                {"id": "q1", "name": "Q1", "kind": "qmt"},
+            ]
+            if kind.value == "qmt"
+            else []
+        )
+    )
     fake_reg.get = MagicMock(return_value=None)
     req = _req_with_session(scope={"session": {}, "registry": fake_reg})
     out = accounts_list(req)
@@ -194,17 +226,6 @@ def test_accounts_list_skips_empty_account_id():
 # ---------------------------------------------------------------------------
 # _get_market_data + delete/refresh routes
 # ---------------------------------------------------------------------------
-
-
-from quantide.web.pages.accounts import (
-    _get_market_data,
-    _get_registry,
-    delete_all_sim_accounts,
-    delete_live_account,
-    delete_sim_account,
-    refresh_live_account,
-    reset_sim_account,
-)
 
 
 def test_get_market_data_no_runtime():
@@ -258,59 +279,54 @@ def test_refresh_live_account_placeholder():
 
 
 def test_delete_all_sim_accounts_no_registry():
-    """[AC-NFR1101-01] When no registry, clears session and redirects."""
-    fake_db = MagicMock()
-    accounts_mod.db = fake_db
     req = MagicMock()
     req.scope = {"session": {}}
-    resp = delete_all_sim_accounts(req)
-    assert resp is not None
+    assert delete_all_sim_accounts(req).status_code == 503
 
 
-def test_delete_all_sim_accounts_with_registry():
-    """[AC-NFR1101-01] When registry has sim accounts, deletes them."""
+@pytest.mark.parametrize("fail", [False, True])
+def test_delete_all_sim_accounts_with_registry(monkeypatch, fail):
     fake_db = MagicMock()
-    accounts_mod.db = fake_db
+    fake_db.get_portfolio.return_value = None
+    if fail:
+        fake_db.delete_clean_sim_portfolio.side_effect = [RuntimeError("boom"), None]
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(return_value=[
-        {"id": "s1", "name": "S1"},
-        {"id": "s2", "name": "S2"},
-    ])
+    fake_reg.get.return_value = MagicMock(principal=1000, total_assets=1000)
+    fake_reg.list_by_kind.return_value = [{"id": "s1"}, {"id": "s2"}]
     req = MagicMock()
-    req.scope = {"session": {"active_account_kind": "sim", "active_account_id": "s1"}, "registry": fake_reg}
+    session = {"active_account_kind": "sim", "active_account_id": "s1"}
+    req.scope = {"session": session, "registry": fake_reg}
     resp = delete_all_sim_accounts(req)
-    assert resp is not None
+    assert [call.args[0] for call in fake_db.delete_clean_sim_portfolio.call_args_list] == [
+        "s1",
+        "s2",
+    ]
+    removed = [call.args[1] for call in fake_reg.unregister.call_args_list]
+    assert removed == (["s2"] if fail else ["s1", "s2"])
+    if fail:
+        assert session["active_account_id"] == "s1"
+        assert "数据库删除失败" in resp.body.decode()
+    else:
+        assert resp.status_code == 303
 
 
-def test_delete_all_sim_accounts_db_error_swallowed():
-    """[AC-NFR1101-01] When db.delete_portfolio raises, continues."""
-    fake_db = MagicMock()
-    fake_db.delete_portfolio = MagicMock(side_effect=Exception("boom"))
-    accounts_mod.db = fake_db
-    fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(return_value=[{"id": "s1"}])
-    req = MagicMock()
-    req.scope = {"session": {}, "registry": fake_reg}
-    resp = delete_all_sim_accounts(req)
-    assert resp is not None
-
-
-def test_delete_sim_account():
+def test_delete_sim_account(monkeypatch):
     """[AC-NFR1101-01] test_delete_sim_account."""
     req = MagicMock()
     req.scope = {"session": {}}
     fake_db = MagicMock()
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
     resp = delete_sim_account(req, account_id="s1")
     assert resp is not None
 
 
-def test_reset_sim_account():
+def test_reset_sim_account(monkeypatch):
     """[AC-NFR1101-01] test_reset_sim_account."""
     req = MagicMock()
     req.scope = {"session": {}}
     fake_db = MagicMock()
-    accounts_mod.db = fake_db
+    monkeypatch.setattr(accounts_mod, "db", fake_db)
     resp = reset_sim_account(req, account_id="s1")
     assert resp is not None
 
@@ -318,9 +334,6 @@ def test_reset_sim_account():
 # ---------------------------------------------------------------------------
 # create_sim_account — early branches
 # ---------------------------------------------------------------------------
-
-
-from quantide.web.pages.accounts import create_sim_account
 
 
 @pytest.mark.asyncio
@@ -348,9 +361,7 @@ async def test_create_sim_account_empty_name():
 async def test_create_sim_account_name_taken():
     """When name already exists, redirects."""
     fake_reg = MagicMock()
-    fake_reg.list_by_kind = MagicMock(return_value=[
-        {"id": "s_old", "name": "Taken"}
-    ])
+    fake_reg.list_by_kind = MagicMock(return_value=[{"id": "s_old", "name": "Taken"}])
     req = MagicMock()
     req.scope = {"session": {}, "registry": fake_reg}
     req.form = AsyncMock(return_value={"name": "Taken", "principal": "100"})

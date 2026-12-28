@@ -32,7 +32,9 @@ def _st(date: dt.date = DAY, asset: str = "600519.SH", value: bool = True) -> pl
     )
 
 
-def _daily(date: dt.date = DAY, status: str = "unpublished", is_st=None, **overrides) -> pl.DataFrame:
+def _daily(
+    date: dt.date = DAY, status: str = "unpublished", is_st=None, **overrides
+) -> pl.DataFrame:
     row = {
         "date": date,
         "asset": "600519.SH",
@@ -155,3 +157,19 @@ def test_aux_shadowed_counts_redundant_writes():
 def test_aux_shadowed_empty_sides_are_zero():
     assert aux_shadowed(pl.DataFrame(), _st(), "st_status") == 0
     assert aux_shadowed(_daily(), pl.DataFrame(), "st_status") == 0
+
+
+@pytest.mark.parametrize("flags", [[True, False], [False, True]])
+def test_calendar_rejects_conflicting_exchange_rows_before_upsert(tmp_path, flags):
+    from quantide.data.datasets.store import SyncError, write_calendar
+
+    previous = pl.DataFrame({"date": [DAY], "is_open": [True]})
+    write_calendar(previous, tmp_path)
+    target = tmp_path / "data" / "calendar.parquet"
+    original = target.read_bytes()
+    incoming = pl.DataFrame({"exchange": ["SSE", "SZSE"], "date": [DAY, DAY], "is_open": flags})
+    with pytest.raises(SyncError, match="冲突"):
+        write_calendar(incoming, tmp_path)
+    assert target.read_bytes() == original
+    write_calendar(incoming.with_columns(pl.lit(True).alias("is_open")), tmp_path)
+    assert pl.read_parquet(target).height == 1

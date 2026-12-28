@@ -8,9 +8,10 @@ by another provider is refused per key rather than silently overwritten.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import polars as pl
 
@@ -784,3 +785,188 @@ def _record_written_slice(
             "rows_written": rows_written,
         }
     )
+
+
+class _StageSyncParams(Protocol):
+    start_date: dt.date
+    end_date: dt.date
+    include_minute: bool
+    daily_refetch_dates: list[dt.date]
+    origin: str
+    provider_id: str
+
+    def selected_stages(self) -> tuple[str, ...]: ...
+
+
+def contiguous_date_ranges(dates: Iterable[dt.date]) -> list[tuple[dt.date, dt.date]]:
+    """Collapse arbitrary dates into sorted, inclusive contiguous calendar spans."""
+    ordered = sorted(set(dates))
+    if not ordered:
+        return []
+    ranges: list[tuple[dt.date, dt.date]] = []
+    run_start = run_end = ordered[0]
+    for day in ordered[1:]:
+        if day == run_end + dt.timedelta(days=1):
+            run_end = day
+        else:
+            ranges.append((run_start, run_end))
+            run_start = run_end = day
+    ranges.append((run_start, run_end))
+    return ranges
+
+
+def is_append_only_daily_sync(
+    *,
+    origin: str = "",
+    provider_id: str = "",
+    has_refetch_dates: bool = False,
+) -> bool:
+    """Return whether a daily provider sync should clamp after the local tail."""
+    if has_refetch_dates:
+        return False
+    return bool(provider_id) or origin.startswith("provider_switch:")
+
+
+def select_provider_owners(owners: Iterable[str], provider_id: str = "") -> list[str]:
+    """Select the target extension providers for one dataset sync stage."""
+    owner_list = list(owners)
+    if not provider_id:
+        return owner_list
+    return [provider_id] if provider_id in owner_list else []
+
+
+def provider_sync_ranges(
+    dataset: str,
+    *,
+    start_date: dt.date,
+    end_date: dt.date,
+    daily_refetch_dates: Iterable[dt.date] = (),
+    selected_stages: tuple[str, ...] = (),
+    append_only: bool = False,
+    next_daily_start: Callable[[dt.date], dt.date] | None = None,
+) -> list[tuple[dt.date, dt.date]]:
+    """Resolve the inclusive date spans to request from an extension provider.
+
+    Append-only switch tasks clamp ``bars:1d`` strictly after the local tail so
+    converted history is untouched.  Historical maintenance, field upgrades and
+    gap retries keep their requested windows or explicit refetch dates.
+    """
+    if dataset != "bars:1d":
+        return [(start_date, end_date)] if start_date <= end_date else []
+    refetch = sorted(set(daily_refetch_dates))
+    if refetch and selected_stages == ("daily_bars",):
+        return contiguous_date_ranges(refetch)
+    start = next_daily_start(start_date) if append_only and next_daily_start else start_date
+    ranges = [(start, end_date)] if start <= end_date else []
+    extra = [day for day in refetch if not (start <= day <= end_date)]
+    if extra:
+        ranges.extend(contiguous_date_ranges(extra))
+    return ranges
+
+
+def run_stage_provider_sync(
+    dataset: DatasetId,
+    params: _StageSyncParams,
+    *,
+    cancel: Any,
+    next_daily_start: Callable[[dt.date], dt.date],
+    runner: Callable[[str, str, dt.date, dt.date], None],
+) -> bool:
+    """Route one pipeline dataset stage to enabled extension providers."""
+    if dataset == "bars:30m" and not params.include_minute:
+        return False
+    from quantide.data.datasets.ownership import provider_owners_for
+
+    owners = provider_owners_for(dataset)
+    if not owners:
+        return False
+    target_owners = select_provider_owners(owners, params.provider_id)
+    if not target_owners:
+        return True
+    ranges = provider_sync_ranges(
+        dataset,
+        start_date=params.start_date,
+        end_date=params.end_date,
+        daily_refetch_dates=params.daily_refetch_dates,
+        selected_stages=params.selected_stages(),
+        append_only=is_append_only_daily_sync(
+            origin=params.origin,
+            provider_id=params.provider_id,
+            has_refetch_dates=bool(params.daily_refetch_dates),
+        ),
+        next_daily_start=next_daily_start,
+    )
+    for start, end in ranges:
+        for owner_id in target_owners:
+            if cancel is not None and cancel.is_set():
+                return True
+            runner(owner_id, dataset, start, end)
+    return True
+
+
+def _repaired_daily_pairs(
+    targets: set[tuple[dt.date, str]], home: str | Path | None
+) -> list[tuple[dt.date, str]]:
+    """Scan only the requested keys and adjustment column, bounded by a partition."""
+    from quantide.data.datasets.store import daily_bars_root
+
+    dates = sorted({day for day, _ in targets})
+    assets = sorted({asset for _, asset in targets})
+    values: dict[tuple[dt.date, str], bool] = {}
+    for path in sorted(daily_bars_root(home).rglob("*.parquet")):
+        frame = (
+            pl.scan_parquet(path, hive_partitioning=False)
+            .select(pl.col("date").cast(pl.Date), "asset", "adjust")
+            .filter(pl.col("date").is_in(dates), pl.col("asset").is_in(assets))
+            .select("date", "asset", pl.col("adjust").is_finite() & (pl.col("adjust") > 0))
+            .collect()
+        )
+        for day, asset, valid in frame.iter_rows():
+            if (day, asset) in targets:
+                values[day, asset] = bool(valid)
+    return [key for key, valid in values.items() if valid]
+
+
+def reconcile_provider_daily_gaps(
+    refetch_dates: Iterable[dt.date],
+    *,
+    all_markets_owned: bool,
+    home: str | Path | None = None,
+) -> None:
+    """Reconcile active adjustment-factor gaps after a provider daily refetch."""
+    requested = set(refetch_dates)
+    if not requested:
+        return
+    from quantide.data.datasets.ownership import (
+        market_of,
+        provider_owned_markets,
+        provider_owners_for,
+    )
+    from quantide.service.data_gaps import (
+        DataGapStore,
+        reconcile_adjustment_gaps,
+        resolve_adjustment_gaps,
+    )
+
+    markets = provider_owned_markets("bars:1d")
+    targets = {
+        (record.start, record.asset)
+        for record in DataGapStore().active()
+        if record.dataset == "daily_bars"
+        and record.reason_code == "missing_adj_factor"
+        and record.start == record.end
+        and record.start in requested
+        and (all_markets_owned or market_of(record.asset) in markets)
+    }
+    if not targets:
+        return
+    pairs = _repaired_daily_pairs(targets, home)
+    if all_markets_owned:
+        owners = sorted(provider_owners_for("bars:1d"))
+        reconcile_adjustment_gaps(
+            requested,
+            repaired_targets=pairs,
+            source=",".join(owners) if owners else "provider",
+        )
+    elif pairs:
+        resolve_adjustment_gaps(pairs)

@@ -400,12 +400,8 @@ def _field_upgrade_windows(
 ) -> tuple[BackfillWindow, ...]:
     """Plan a bounded refetch of existing sessions whose limit fields are NULL.
 
-    A source upgrade (BaoStock-only to Tushare) must backfill ``up_limit`` /
-    ``down_limit`` on rows that already exist.  The daily store skips stored
-    dates, so those days need an explicit refetch.  Only dates the newly active
-    source actually supports are planned, and the plan is bounded to
-    ``MAX_BACKFILL_WINDOWS_PER_RUN`` month windows so it cannot crowd out older
-    genuine daily gaps.  Missing rows are *not* treated as suspensions here;
+    Limit refetch to missing fields on supported dates, bounded by month
+    so upgrades cannot crowd out older gaps. Never infer suspension from missing rows.
     the refetch either fills the fields or the day stays a reported gap.  A
     session already recorded as a non-retryable limit-field gap (a source that
     genuinely has no band for it) is not planned again, so it never loops.
@@ -433,7 +429,14 @@ def _field_upgrade_windows(
         available_end=end,
     )
     return tuple(
-        BackfillWindow(window.start, window.end, "upgrade", window.datasets) for window in windows
+        BackfillWindow(
+            window.start,
+            window.end,
+            "upgrade",
+            window.datasets,
+            tuple(sorted(day for day in missing_fields if window.start <= day <= window.end)),
+        )
+        for window in windows
     )[:MAX_BACKFILL_WINDOWS_PER_RUN]
 
 
@@ -761,7 +764,7 @@ def _confirm_upgrade(window: BackfillWindow, result: Any = None) -> str:
     * a plain transient/unknown miss -> a retryable pending gap with a short
       backoff.  Neither branch ever marks the window permanently unfillable.
     """
-    sessions = sorted(trading_sessions(calendar, window.start, window.end))
+    sessions = sorted(window.target_dates or trading_sessions(calendar, window.start, window.end))
     remaining = _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
     if not remaining:
         _resolve_gap("daily_bars", window)
@@ -820,6 +823,8 @@ def _upgrade_backoff(window: BackfillWindow, source_blocked: bool) -> datetime.t
 
 def _upgrade_target_dates(window: BackfillWindow) -> set[datetime.date]:
     """Return the stored sessions in ``window`` that the upgrade must refetch."""
+    if window.target_dates:
+        return set(window.target_dates)
     sessions = sorted(trading_sessions(calendar, window.start, window.end))
     return _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
 

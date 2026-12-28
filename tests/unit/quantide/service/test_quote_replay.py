@@ -220,3 +220,50 @@ def test_opening_evidence_requires_confirmation_in_first_minute():
     state = {"day": str(DATE), "symbols": SYMBOLS, "assets": {}}
     quote_day.accumulate(state, SAMPLE, _time(9, 26))
     assert "09:25" in quote_day.coverage_issue(state["assets"][SAMPLE["asset"]])
+
+
+def test_corrected_unit_with_suspended_reference_only_allows_reobservation(monkeypatch):
+    digest = write_wire(monkeypatch)
+    path = ai_quote_tools.draft_path(ID)
+    source = path.read_text()
+    simulate_day(monkeypatch, obs.Observation(), ID, digest, mismatch="units")
+    state = obs.report(path, source)
+    references = state["reference_rows"]
+    references[SYMBOLS[-1]] = {"price_status": "suspended"}
+    monkeypatch.setattr(obs, "history", lambda *_: references)
+    obs._compare(state)
+    assert state["status"] == "FAIL" and len(state["unverified"]) == 1
+    repair = replay.Repair.open(path, source, state)
+    with pytest.raises(QuoteError, match="仍不一致"):
+        repair.check(path, repair.candidate({"encoding": "utf-8"}), None)
+    conclusion = repair.check(path, repair.candidate(UNIT_PATCH), None)
+    assert "仍须重新观察" in conclusion
+    assert not realtime_source() and state["status"] == "FAIL"
+    state["reference_rows"].pop(SYMBOLS[0])
+    repair = replay.Repair.open(path, source, state)
+    with pytest.raises(QuoteError, match="证据不足"):
+        repair.check(path, repair.candidate(UNIT_PATCH), None)
+
+
+def test_observation_restores_committed_prefix_before_next_append(recorded):
+    path, _, state = recorded
+    state["status"] = "OBSERVING"
+    committed = list(replay._frames(path, state))
+    replay.record(path, dict(state), b"not saved", _time(9, 26))
+    with pytest.raises(QuoteError):
+        list(replay._frames(path, state))
+    replay.recover_capture(path, state)
+    replay.record(path, state, b"next", _time(9, 27))
+    assert list(replay._frames(path, state)) == [*committed, (_time(9, 27), b"next")]
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_observation_does_not_overwrite_damaged_committed_evidence(recorded, short):
+    path, _, state = recorded
+    state["status"] = "OBSERVING"
+    target = path.with_suffix(".frames")
+    damaged = target.read_bytes()[:-1] + (b"" if short else b"!!")
+    target.write_bytes(damaged)
+    with pytest.raises(QuoteError):
+        replay.recover_capture(path, state)
+    assert target.read_bytes() == damaged

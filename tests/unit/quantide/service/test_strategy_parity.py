@@ -139,3 +139,57 @@ def test_each_ml_strategy_has_shadow_run_evidence(strategy_class):
     parity = parity_report(strategy_class, bundle.request)
     assert parity.identical, parity.as_dict()
     assert len(parity.paper) == len(report.fills)
+
+
+def test_intraday_parity_keeps_new_lots_locked_between_slots(tmp_path, monkeypatch):
+    from quantide.service import strategy_parity as replay
+    from quantide.service.strategy_tracking import TrackingStore
+
+    day = dt.date(2026, 12, 24)
+    slots = [
+        dt.datetime.combine(day, dt.time(10, 0)) + dt.timedelta(minutes=30 * i) for i in range(3)
+    ]
+    slots.append(slots[0] + dt.timedelta(days=1))
+    broker = replay._RecordingShadowBroker(
+        portfolio_id="p",
+        principal=10000,
+        cash=10000,
+        positions=[],
+        trade_date=day,
+        config={},
+        portfolio_name="p",
+    )
+    monkeypatch.setattr(replay, "_intraday_slots", lambda: slots)
+    monkeypatch.setattr(
+        replay, "_bucket_rows", lambda _: {"A": dict(asset="A", open=10.0, close=10.0)}
+    )
+    monkeypatch.setattr(replay, "_apply_corporate_actions", lambda *_: None)
+    store = TrackingStore(tmp_path / "tracking.db")
+    store.enqueue_next_open_intent(
+        runtime_id="r",
+        portfolio_id="p",
+        strategy_id="s",
+        signal_date=day,
+        target_date=day,
+        signal_bar=slots[0],
+        target_bar=slots[1],
+        method="buy",
+        args=["A", 100],
+        kwargs={"price": 0},
+        intent_key="buy",
+    )
+    snapshots = []
+
+    class Probe:
+        def __init__(self, broker, config):
+            self.broker = broker
+
+        async def init(self):
+            pass
+
+        async def on_bar(self, tm):
+            if (pos := self.broker.positions.get("A")) is not None:
+                snapshots.append((tm, pos.shares, pos.avail))
+
+    replay._replay_intraday(Probe, broker, store, "r", {})
+    assert snapshots == [(slots[1], 100, 0), (slots[2], 100, 0), (slots[3], 100, 100)]

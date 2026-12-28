@@ -349,6 +349,23 @@ def _raw_plugin_panel(panel: pl.DataFrame) -> pl.DataFrame:
     return panel.with_columns(exprs) if exprs else panel
 
 
+def _minute_panel(raw: pl.DataFrame, requested: Sequence[str] | None) -> pl.DataFrame:
+    from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS, compute_minute_features
+
+    keys = raw.select("asset", "dt")
+    names = [
+        plugin.factor_id
+        for plugin in MINUTE_FACTOR_PLUGINS
+        if (requested is None or plugin.factor_id in requested)
+        and set(plugin.required_columns).issubset(raw.columns)
+    ]
+    if not names:
+        return keys
+    frame = raw.with_columns(pl.col("dt").alias("date"))
+    values = compute_minute_features(frame, names).rename({"date": "dt"})
+    return keys.join(values, on=["asset", "dt"], how="left", validate="1:1")
+
+
 def compute_feature_panel(
     panel: pl.DataFrame,
     feature_cols: Sequence[str] | None = None,
@@ -366,8 +383,10 @@ def compute_feature_panel(
     date_col = "dt" if interval != "1d" else "date"
     if interval == "1d":
         result = compute_alpha_features(panel, stock_meta=stock_meta)
+    elif interval == "30m":
+        result = _minute_panel(_raw_plugin_panel(panel), feature_cols)
     else:
-        result = panel.select(["asset", date_col])
+        result = _raw_plugin_panel(panel).select(["asset", date_col])
     external = external_feature_ids(feature_cols, interval)
     if not external:
         return result

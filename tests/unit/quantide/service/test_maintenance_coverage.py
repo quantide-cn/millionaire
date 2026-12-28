@@ -217,3 +217,25 @@ def test_failed_daily_stage_observes_primary_budget(monkeypatch):
     maintenance._record_backfill_failure(window, task, budget)
     budget.observe.assert_called_once()
     assert record.call_count == 1 and record.call_args.kwargs["dataset"] == "daily_basic"
+
+
+def test_upgrade_does_not_refetch_or_confirm_intervening_complete_day(monkeypatch):
+    from datetime import date
+
+    from quantide.service import maintenance as service
+
+    first, middle, last = [date(2026, 12, day) for day in (21, 22, 23)]
+    sessions = {first, middle, last}
+    monkeypatch.setattr(service, "_dataset_planned", lambda *_: True)
+    monkeypatch.setattr(service, "_days_missing_limit_fields", lambda _: {first, last})
+    monkeypatch.setattr(service, "_days_missing_supported_market", lambda _: set())
+    monkeypatch.setattr(service, "_exclude_cooling_limit_gaps", lambda days, *_: days)
+    (window,) = service._field_upgrade_windows(first, last, sessions, sessions)
+    assert window.target_dates == (first, last)
+    checked = []
+    monkeypatch.setattr(
+        service, "_days_missing_limit_fields", lambda days: checked.extend(days) or set()
+    )
+    monkeypatch.setattr(service, "_resolve_gap", lambda *_: None)
+    assert service._confirm_upgrade(window) == "ok"
+    assert checked == [first, last]

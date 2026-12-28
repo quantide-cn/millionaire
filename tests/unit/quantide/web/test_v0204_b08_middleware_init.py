@@ -5,12 +5,11 @@ Target: raise coverage from 42% to >=80%.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from quantide.web.middleware_init import InitCheckMiddleware, check_init_redirect
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -29,6 +28,7 @@ def _make_request(path: str = "/", method: str = "GET", query: dict | None = Non
 def patched_init_wizard():
     """Patch init_wizard singleton to control is_initialized behavior."""
     from quantide.web import middleware_init as mi
+
     original_get = mi.init_wizard.is_initialized
     yield mi.init_wizard
     mi.init_wizard.is_initialized = original_get
@@ -125,16 +125,19 @@ async def test_init_middleware_init_wizard_post_returns_403(patched_init_wizard)
 
 @pytest.mark.asyncio
 async def test_init_middleware_handles_is_initialized_exception(patched_init_wizard):
-    """When is_initialized raises, treat as uninitialized (allows continued access)."""
+    """A failed state read must not send a configured user to first-install setup."""
+
     def _boom():
         raise RuntimeError("db error")
+
     patched_init_wizard.is_initialized = _boom
     middleware = InitCheckMiddleware(app=MagicMock())
     req = _make_request("/home", method="GET")
     call_next = AsyncMock(return_value="OK")
     out = await middleware.dispatch(req, call_next)
-    # Because initialized=False (exception), it should redirect.
-    assert out.status_code == 302
+    assert out.status_code == 503
+    assert "location" not in out.headers
+    call_next.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +160,9 @@ def test_check_init_redirect_initialized(patched_init_wizard):
 
 def test_check_init_redirect_handles_exception(patched_init_wizard):
     """When is_initialized raises, returns None (no redirect)."""
+
     def _boom():
         raise RuntimeError("err")
+
     patched_init_wizard.is_initialized = _boom
     assert check_init_redirect() is None

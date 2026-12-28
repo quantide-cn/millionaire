@@ -9,8 +9,6 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from tests.support.provider_fixture import adapt_provider_source, all_caps
-
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.ports import DatasetCapability
 from quantide.data.datasets.registry import load_registry, record_check
@@ -18,7 +16,6 @@ from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_s
 from quantide.data.datasets.schema import schema_for
 from quantide.data.datasets.store import read_daily_bars, write_daily_bars
 from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
-from tests.support.provider_fixture import adapt_provider_source, all_caps
 from quantide.service.provider_switch import (
     clear_preview_cache,
     connect_provider,
@@ -28,6 +25,7 @@ from quantide.service.provider_switch import (
     preview_provider,
     retry_switch,
 )
+from tests.support.provider_fixture import adapt_provider_source, all_caps
 
 CAPABILITIES = (
     DatasetCapability(dataset="calendar", markets=("SH", "SZ")),
@@ -84,26 +82,39 @@ def _daily_rows(*, is_st: bool = True) -> pl.DataFrame:
     adj = read_sample("adj_factor").filter(pl.col("asset") == "601398.SH")
     limits = read_sample("limit_price").filter(pl.col("asset") == "601398.SH")
     st = read_sample("st_status").filter(pl.col("asset") == "601398.SH")
-    frame = (
-        bars.join(adj.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left")
-        .join(limits.select(["date", "asset", "up_limit", "down_limit"]), on=["date", "asset"], how="left")
+    frame = bars.join(
+        adj.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left"
+    ).join(
+        limits.select(["date", "asset", "up_limit", "down_limit"]), on=["date", "asset"], how="left"
     )
     if is_st:
         frame = frame.join(st.select(["date", "asset", "is_st"]), on=["date", "asset"], how="left")
     else:
         frame = frame.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_st"))
-    order = ["date", "asset", "open", "high", "low", "close", "volume", "amount",
-             "adjust", "is_st", "up_limit", "down_limit"]
+    order = [
+        "date",
+        "asset",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "adjust",
+        "is_st",
+        "up_limit",
+        "down_limit",
+    ]
     return frame.select(order)
 
 
 def _provider_caps(source: str) -> tuple[DatasetCapability, ...]:
-    if "DatasetCapability(dataset=\"calendar\"" not in source:
+    if 'DatasetCapability(dataset="calendar"' not in source:
         caps = [cap for cap in CAPABILITIES if cap.dataset != "calendar"]
-        if "DatasetCapability(dataset=\"security_list\"" not in source:
+        if 'DatasetCapability(dataset="security_list"' not in source:
             caps = [cap for cap in caps if cap.dataset != "security_list"]
         return tuple(caps)
-    if "DatasetCapability(dataset=\"security_list\"" not in source:
+    if 'DatasetCapability(dataset="security_list"' not in source:
         return tuple(cap for cap in CAPABILITIES if cap.dataset != "security_list")
     return CAPABILITIES
 
@@ -132,7 +143,15 @@ def _register(provider_id: str, path: Path, capabilities: tuple[DatasetCapabilit
     )
 
 
-def _env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, source: str, multiplier: float = 2.0, bad_ratio: bool = False, is_st: bool = True):
+def _env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    source: str,
+    multiplier: float = 2.0,
+    bad_ratio: bool = False,
+    is_st: bool = True,
+):
     config = tmp_path / "config"
     market = tmp_path / "market"
     previous = set_app_config_dir_override(config)
@@ -141,9 +160,7 @@ def _env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, source: str, multip
     provider_dir = config / "providers"
     provider_dir.mkdir(parents=True)
     for dataset in ("calendar", "security_list", "adj_factor", "limit_price", "st_status"):
-        read_sample(dataset).write_parquet(
-            provider_dir / f"{dataset.replace(':', '_')}.parquet"
-        )
+        read_sample(dataset).write_parquet(provider_dir / f"{dataset.replace(':', '_')}.parquet")
     daily = _daily_rows(is_st=is_st)
     old = daily
     write_daily_bars(old, market)
@@ -177,14 +194,15 @@ def _env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, source: str, multip
     provider_id = "good_all"
     source = textwrap.dedent(source).replace("{provider_id}", provider_id)
     adapted = adapt_provider_source(source, provider_dir)
-    if 'DatasetCapability(dataset="calendar", markets=("SH", "SZ")),' not in textwrap.dedent(source):
+    if 'DatasetCapability(dataset="calendar", markets=("SH", "SZ")),' not in textwrap.dedent(
+        source
+    ):
         adapted = adapted.replace(
             'DatasetCapability(dataset="calendar", markets=("SH", "SZ"),),', ""
         )
     source = adapted
     path = provider_dir / f"{provider_id}.py"
     path.write_text(source, encoding="utf-8")
-    from tests.support.provider_fixture import all_caps
 
     caps = all_caps(("SH", "SZ"))
     _register(provider_id, path, caps)
@@ -210,7 +228,9 @@ def test_preview_reports_coverage_and_factor_plan_without_writing(tmp_path, monk
         set_app_config_dir_override(previous)
 
 
-def test_connect_rebases_old_factors_enables_owner_and_records_append_task(tmp_path, monkeypatch, db):
+def test_connect_rebases_old_factors_enables_owner_and_records_append_task(
+    tmp_path, monkeypatch, db
+):
     _, market, previous, provider_id = _env(tmp_path, monkeypatch, source=_PROVIDER)
     try:
         assert db is not None
@@ -299,9 +319,7 @@ def test_non_constant_factor_ratio_rejects_and_keeps_data_and_registry(tmp_path,
         assert list_switches(provider_id)
 
         # Repair external data, then retry the failed switch by its journal id.
-        factors = read_sample("adj_factor").with_columns(
-            (pl.col("adjust") * 2.0).alias("adjust")
-        )
+        factors = read_sample("adj_factor").with_columns((pl.col("adjust") * 2.0).alias("adjust"))
         factors.select(list(schema_for("adj_factor").columns)).write_parquet(
             provider_dir / "adj_factor.parquet"
         )
@@ -402,3 +420,77 @@ def test_cancel_old_tasks_only_stops_overlapping_different_provider(monkeypatch)
         assert calls == []
     finally:
         service._running_task_id = previous_running
+
+
+def test_retry_interrupted_rebase_restores_partitions_before_recalculating(
+    tmp_path, monkeypatch, db
+):
+    from quantide.data.datasets import store
+
+    class PowerLoss(BaseException):
+        pass
+
+    _, market, previous, provider_id = _env(tmp_path, monkeypatch, source=_PROVIDER)
+    try:
+        before = read_daily_bars(market)
+        write = store.write_parquet
+
+        def interrupt(frame, path):
+            write(frame, path)
+            raise PowerLoss()
+
+        with monkeypatch.context() as crash:
+            crash.setattr(store, "write_parquet", interrupt)
+            with pytest.raises(PowerLoss):
+                connect_provider(provider_id, start_sync=False)
+        pending = latest_switch(provider_id)
+        assert pending["status"] == "running"
+        partial = read_daily_bars(market)
+        assert not partial.equals(before)
+        assert (partial["adjust"] == before["adjust"]).any()
+        result = retry_switch(pending["switch_id"], start_sync=False)
+        assert result["status"] == "succeeded", result
+        old = next(item for item in list_switches() if item["switch_id"] == pending["switch_id"])
+        assert old["rolled_back"] and old["status"] == "failed"
+        after = read_daily_bars(market)
+        assert after["adjust"].to_list() == [value * 2 for value in before["adjust"]]
+        assert after.drop("adjust").equals(before.drop("adjust"))
+    finally:
+        clear_preview_cache()
+        set_app_config_dir_override(previous)
+
+
+def test_switch_during_sync_leaves_files_and_owner_untouched(tmp_path, monkeypatch, db):
+    from quantide.service.data_sync import data_sync_service
+
+    _, market, previous, provider_id = _env(tmp_path, monkeypatch, source=_PROVIDER)
+    try:
+        before = read_daily_bars(market)
+        monkeypatch.setattr(data_sync_service, "_running_task_id", "already-running")
+        record = connect_provider(provider_id)
+        assert record["status"] == "failed" and "同步正在运行" in record["error"]
+        assert record["sync_task"] is None
+        assert read_daily_bars(market).equals(before)
+        assert load_registry().enabled == {}
+    finally:
+        clear_preview_cache()
+        set_app_config_dir_override(previous)
+
+
+def test_append_worker_only_sees_verified_switch(tmp_path, monkeypatch, db):
+    from quantide.service import provider_switch
+
+    _, _, previous, provider_id = _env(tmp_path, monkeypatch, source=_PROVIDER)
+    observed = []
+
+    def launch(task_id):
+        observed.append((task_id, latest_switch(provider_id)["status"]))
+
+    try:
+        monkeypatch.setattr(provider_switch, "_launch_sync", launch)
+        record = connect_provider(provider_id)
+        assert record["sync_task"]["launched"] is True
+        assert observed == [(record["sync_task"]["task_id"], "succeeded")]
+    finally:
+        clear_preview_cache()
+        set_app_config_dir_override(previous)
