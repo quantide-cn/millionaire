@@ -517,7 +517,16 @@ def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, prof
     digest = write_wire(monkeypatch, provider)
     manager = obs.Observation()
     path = tools.draft_path(provider)
-    monkeypatch.setattr(obs, "market_now", lambda: _time(9, 25))
+    now = _time(9, 25)
+
+    def advance(seconds):
+        nonlocal now
+        now += dt.timedelta(seconds=seconds)
+        assert now <= _time(15, 31)
+
+    monkeypatch.setattr(obs, "market_now", lambda: now)
+    monkeypatch.setattr(quote_wire, "market_now", lambda: now)
+    monkeypatch.setattr(manager._stop, "wait", advance)
     monkeypatch.setattr(obs, "_next_day", lambda _: DATE)
     monkeypatch.setattr(quote_transport, "_get", lambda *_: b"private-response")
     monkeypatch.setattr(manager, "_start", manager._observe)
@@ -527,6 +536,12 @@ def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, prof
     manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
     saved = obs.report(path, path.read_text())
     assert saved["status"] == "FAIL" and saved["protocol_failed"] and saved["auto_feedback_sent"]
+    from quantide.service import quote_replay
+
+    frames = list(quote_replay._frames(path, saved))
+    assert saved["failed_frames"] == len(frames) == 251
+    assert saved["first_error_frame"] == 1
+    assert frames[0][0] == _time(9, 25) and frames[-1][0] == _time(15, 1)
     with pytest.raises(QuoteError):
         manager.analyze(key, digest, "unrelated")
     manager._auto_feedback(path, saved)

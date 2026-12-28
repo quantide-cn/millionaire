@@ -18,9 +18,10 @@ from quantide.service.strategy_tracking import TrackingStore
 from tests.unit.quantide.service.test_quote_workshop import SAMPLE, SYMBOLS, _time
 
 
-def test_reopen_mixed_batch_keeps_fresh_symbols_only():
+@pytest.mark.parametrize("second", [0, 9, 12, 15, 33, 36, 47, 48, 52, 53, 56])
+def test_reopen_mixed_batch_keeps_fresh_symbols_only(second):
     fresh = dict(SAMPLE, ts=_time(13, 0).isoformat())
-    late = dict(fresh, asset=SYMBOLS[1], ts=_time(12, 59).replace(second=52).isoformat())
+    late = dict(fresh, asset=SYMBOLS[1], ts=_time(12, 59).replace(second=second).isoformat())
 
     def read(now, live=True):
         return workshop.read_batch(

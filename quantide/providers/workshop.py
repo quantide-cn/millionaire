@@ -130,7 +130,9 @@ def lunch_placeholder(value: Any, received: dt.datetime) -> bool:
         return False
     if stamp.tzinfo:
         stamp = stamp.astimezone(DEFAULT_TIMEZONE).replace(tzinfo=None)
-    return stamp.date() == received.date() and dt.time(12, 59, 45) <= stamp.time() < dt.time(13)
+    # One response can contain an entire minute of unsynchronised heartbeats.
+    # Discard them, never promote them to afternoon trades.
+    return stamp.date() == received.date() and dt.time(12, 59) <= stamp.time() < dt.time(13)
 
 
 def read_batch(
