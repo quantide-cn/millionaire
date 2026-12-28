@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from quantide.config.realtime_source import configure_realtime_source, realtime_source
-from quantide.providers import quote_plan, quote_transport, quote_wire
+from quantide.providers import quote_plan, quote_transport, quote_wire, workshop
 from quantide.providers.workshop import QuoteError
 from quantide.service import ai_agent
 from quantide.service import ai_quote_tools as tools
@@ -273,7 +273,15 @@ def test_declaration_is_not_a_verdict_and_model_cannot_authorize_network(profile
 
 
 def simulate_day(
-    monkeypatch, manager, provider, digest, *, mismatch=False, ready_at=None, feedback=False
+    monkeypatch,
+    manager,
+    provider,
+    digest,
+    *,
+    mismatch=False,
+    ready_at=None,
+    feedback=False,
+    reopening=False,
 ):
     now = _time(9, 24)
     calls = []
@@ -303,10 +311,13 @@ def simulate_day(
         elif mismatch:
             actual = row["amount"] * 1000
             amounts = f"0/{actual + (50 if stamp.hour == 15 else 0)}/{actual}"
-        return "".join(
+        packet = "".join(
             f'row_{s[-2:].lower()}{s[:6]}="{stamp:%Y%m%d%H%M%S}|{row["price"]}|10|10|{row["high"]}|{row["low"]}|{volume}|{amounts}|11|9|private-marker";'
             for s in SYMBOLS
         ).encode()
+        if reopening and now == _time(13, 0):
+            return packet.replace(b"20260601130000", b"20260601125909", len(SYMBOLS) - 1)
+        return packet
 
     def wait(seconds):
         nonlocal now
@@ -315,6 +326,7 @@ def simulate_day(
 
     monkeypatch.setattr(quote_transport, "_get", fetch)
     monkeypatch.setattr(obs, "market_now", lambda: now)
+    monkeypatch.setattr(workshop, "market_now", lambda: now)
     monkeypatch.setattr(quote_wire, "market_now", lambda: now)
     monkeypatch.setattr(obs, "_next_day", lambda t: DATE)
     monkeypatch.setattr(obs, "history", lambda *_: _references())
@@ -338,9 +350,10 @@ def test_wire_observation_and_activation_reuse_only_approved_version(db, profile
         manager.request(
             ID, digest, "start", ",".join(SYMBOLS), "https://qt.gtimg.cn/other=", authorized=True
         )
-    calls = simulate_day(monkeypatch, manager, ID, digest)
+    calls = simulate_day(monkeypatch, manager, ID, digest, reopening=True)
     state = obs.report(path, source)
     assert state["status"] == "PASS" and not realtime_source(), state["message"]
+    assert state["assets"][SYMBOLS[-1]]["count"] == state["assets"][SYMBOLS[0]]["count"] + 1
     assert calls[0] == _time(9, 25) and calls[-1] == _time(15, 1) and len(calls) == len(set(calls))
     manager.request(ID, digest, "activate", run_id=state["run_id"])
     assert quote_plan.selected_feed().endpoint == ENDPOINT
@@ -517,16 +530,7 @@ def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, prof
     digest = write_wire(monkeypatch, provider)
     manager = obs.Observation()
     path = tools.draft_path(provider)
-    now = _time(9, 25)
-
-    def advance(seconds):
-        nonlocal now
-        now += dt.timedelta(seconds=seconds)
-        assert now <= _time(15, 31)
-
-    monkeypatch.setattr(obs, "market_now", lambda: now)
-    monkeypatch.setattr(quote_wire, "market_now", lambda: now)
-    monkeypatch.setattr(manager._stop, "wait", advance)
+    monkeypatch.setattr(obs, "market_now", lambda: _time(9, 25))
     monkeypatch.setattr(obs, "_next_day", lambda _: DATE)
     monkeypatch.setattr(quote_transport, "_get", lambda *_: b"private-response")
     monkeypatch.setattr(manager, "_start", manager._observe)
@@ -536,12 +540,6 @@ def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, prof
     manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
     saved = obs.report(path, path.read_text())
     assert saved["status"] == "FAIL" and saved["protocol_failed"] and saved["auto_feedback_sent"]
-    from quantide.service import quote_replay
-
-    frames = list(quote_replay._frames(path, saved))
-    assert saved["failed_frames"] == len(frames) == 251
-    assert saved["first_error_frame"] == 1
-    assert frames[0][0] == _time(9, 25) and frames[-1][0] == _time(15, 1)
     with pytest.raises(QuoteError):
         manager.analyze(key, digest, "unrelated")
     manager._auto_feedback(path, saved)

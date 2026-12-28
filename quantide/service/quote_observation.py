@@ -188,19 +188,6 @@ def _unconfirmed(state: Row) -> list[str]:
     return [s for s in state["symbols"] if not state["assets"].get(s, {}).get("auction")]
 
 
-def _batch(feed: Feed, symbols: list[str], state: Row, path: Path | None) -> list[Row]:
-    try:
-        return feed.batch(symbols)
-    except Exception as exc:
-        if path and (raw := feed.take_payload()) is not None:
-            quote_replay.record(path, state, raw, market_now())
-            if not isinstance(exc, QuoteError):
-                raise QuoteError("报文解析异常，请检查字段和编码。") from exc
-        if isinstance(exc, QuoteError):
-            raise
-        return []
-
-
 def _sample(
     state: Row, feed: Feed, stop: threading.Event, path: Path | None, now: dt.datetime
 ) -> None:
@@ -209,12 +196,20 @@ def _sample(
         symbols = _unconfirmed(state)
         if not symbols:
             return
-    rows = _batch(feed, symbols, state, path)
+    try:
+        rows = feed.batch(symbols)
+    except QuoteError:
+        if path and (raw := feed.take_payload()) is not None:
+            quote_replay.record(path, state, raw, market_now())
+            state["protocol_failed"] = True
+        raise
+    except Exception:
+        rows = []
     received = await_quote_time(rows, market_now)
-    if path and (raw := feed.take_payload()) is not None:
-        quote_replay.record(path, state, raw, received)
     if stop.is_set():
         return
+    if path and (raw := feed.take_payload()) is not None:
+        quote_replay.record(path, state, raw, received)
     _receive(state, rows, received)
     if opening_minute(now) and _unconfirmed(state):
         count = len(_unconfirmed(state))
@@ -241,29 +236,13 @@ def _tick(
 ) -> None:
     day = dt.date.fromisoformat(state["day"])
     if now.date() > day or (now.date() == day and now.time() >= _OBSERVATION_END):
-        if state.get("protocol_failed"):
-            state.update(status="FAIL", message=state["first_error"])
-            return
         state["status"] = "WAITING"
         state["message"] = "观察采样已结束，等待日线同步完成后自动对照。"
         return
     if now.date() != day or not polling_time(now):
         return
     state["status"] = "OBSERVING"
-    before = state.get("frames", 0)
-    try:
-        _sample(state, feed, stop, path, now)
-    except QuoteError as exc:
-        # Only a durably recorded payload is replayable. Transport refusals,
-        # changed bindings and storage limits still stop the subscription.
-        if state.get("frames", 0) == before:
-            raise
-        state["protocol_failed"] = True
-        state.setdefault("first_error", str(exc))
-        state.setdefault("first_error_frame", before + 1)
-        state["failed_frames"] = state.get("failed_frames", 0) + 1
-    if state.get("protocol_failed"):
-        state["message"] = f"报文校验失败，继续录制至收盘。{state['first_error']}"
+    _sample(state, feed, stop, path, now)
 
 
 def _save(path: Path, state: Row) -> None:
@@ -594,8 +573,8 @@ class Observation:
             state.get("paused", False),
             state.get("frames", 0),
         )
-        if state["status"] == "FAIL" and state.get("protocol_failed") and not self._stop.is_set():
-            # Feedback may replace the draft, so only send after capture ends.
+        if state.get("protocol_failed") and not self._stop.is_set():
+            # A decoder failure ends sampling before the daily sync event.
             with self._lock:
                 if self._thread is threading.current_thread():
                     self._thread = None

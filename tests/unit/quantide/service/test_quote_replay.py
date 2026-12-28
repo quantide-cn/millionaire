@@ -68,7 +68,7 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
     path = ai_quote_tools.draft_path(provider)
     source = path.read_text()
     manager = obs.Observation()
-    calls = simulate_day(monkeypatch, manager, provider, digest, mismatch="units")
+    calls = simulate_day(monkeypatch, manager, provider, digest, mismatch="units", reopening=True)
     state = obs.report(path, source)
     assert state["status"] == "FAIL" and state["frames"] == len(calls)
     assert set(state["reference_rows"]) == set(state["differences"]) == set(SYMBOLS)
