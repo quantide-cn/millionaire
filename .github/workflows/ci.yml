@@ -49,9 +49,9 @@ jobs:
   tests:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Coverage alone can take 81 min on Ubuntu. Leave room for the serial CLI
-    # journeys and artifact uploads while keeping per-test timeouts unchanged.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 120 }}
+    # Coverage alone can take 81 min on Ubuntu and 125 min on Windows. Leave
+    # room for both CLI journeys and uploads without changing per-test timeouts.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 180 || 120 }}
     strategy:
       fail-fast: false
       matrix:
