@@ -49,8 +49,9 @@ jobs:
   tests:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Full unit + coverage + real CLI journeys run serially on 2-core runners.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 90 }}
+    # Coverage alone can take 81 min on Ubuntu. Leave room for the serial CLI
+    # journeys and artifact uploads while keeping per-test timeouts unchanged.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 120 }}
     strategy:
       fail-fast: false
       matrix:
