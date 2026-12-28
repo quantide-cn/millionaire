@@ -9,7 +9,6 @@ success or an overwrite.
 
 from __future__ import annotations
 
-import json
 import shutil
 import sqlite3
 from contextlib import closing
@@ -104,3 +103,23 @@ def test_recover_profile_handles_separate_roots(tmp_path: Path) -> None:
     assert recovered.config_home.name == "config"
     assert recovered.data_home.name == "data"
     assert _orders(recovered.config_home / "quantide.db") == list(recovered.orders)
+
+
+def test_unreadable_orders_raise_controlled_error_and_allow_fresh_retry(tmp_path, monkeypatch):
+    from quantide.service import installer_recovery
+
+    bundle = _bundle(tmp_path)
+    failed = tmp_path / "recovery"
+
+    def fail(_):
+        raise sqlite3.DatabaseError("unreadable orders")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(installer_recovery, "_orders", fail)
+        with pytest.raises(RecoveryError) as caught:
+            recover_profile(bundle, failed, 1)
+    assert caught.value.stage == "verify"
+    assert "新目录" in caught.value.detail
+    assert failed.is_dir()
+    restored = recover_profile(bundle, tmp_path / "fresh", 1)
+    assert restored.db_schema == 1

@@ -45,7 +45,9 @@ class RuntimeQuotes:
 
         broker = getattr(self.runtime, "broker", None)
         port = getattr(broker, "port", broker)
-        return not isinstance(port, PaperBroker) or port.factors_ready(self.symbols)
+        # Subscription includes watchlists and pending intents. Only unsettled
+        # holdings invalidate the whole account. Orders check their own asset.
+        return not isinstance(port, PaperBroker) or port.factors_ready(set())
 
     def live_quotes_fresh(self, now: dt.datetime, *, max_age_seconds: float = 60.0) -> bool:
         """Return whether the process has received a recent live quote batch.

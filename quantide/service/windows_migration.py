@@ -31,6 +31,7 @@ service-account ACLs, file locks and registry lifecycle remain a separate gap.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -313,6 +314,9 @@ def _rebuild_recovered_profile(
 ) -> RecoveredProfile:
     recovery_root.mkdir(parents=True, exist_ok=True)
     target = recovery_root / (plan.candidate_version or "recovered")
+    if target.exists():
+        # A failed verification leaves evidence. Never overwrite or reuse it.
+        target = target.with_name(f"{target.name}-{uuid.uuid4().hex[:12]}")
     return hooks.recover(plan.backup_dir, target, expected_from)
 
 

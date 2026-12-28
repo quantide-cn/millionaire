@@ -85,14 +85,28 @@ def recover_profile(
     except Exception as error:  # noqa: BLE001 - any drill failure is a refusal
         raise RecoveryError("restore", f"重建旧 profile 失败：{type(error).__name__}") from None
 
-    database = restored.config_home / "quantide.db"
+    try:
+        return _verify_rebuilt(
+            restored.config_home, restored.data_home, manifest.root, expected_from
+        )
+    except (OSError, sqlite3.Error, RecoveryError) as error:
+        reason = error.detail if isinstance(error, RecoveryError) else type(error).__name__
+        raise RecoveryError(
+            "verify", f"{reason}。失败副本保留在 {target}，请使用新目录重试。"
+        ) from None
+
+
+def _verify_rebuilt(
+    config_home: Path, data_home: Path, backup_root: Path, expected_from: int
+) -> RecoveredProfile:
+    database = config_home / "quantide.db"
     try:
         inspection = inspect_production_profile(
             database,
-            config_manifest_path=restored.config_home / "config_manifest.json",
-            data_manifest_path=restored.data_home / "data_manifest.json",
-            config_dir=restored.config_home,
-            data_home=restored.data_home,
+            config_manifest_path=config_home / "config_manifest.json",
+            data_manifest_path=data_home / "data_manifest.json",
+            config_dir=config_home,
+            data_home=data_home,
         )
     except Exception as error:  # noqa: BLE001 - unreadable restore is a refusal
         raise RecoveryError("verify", f"恢复结果不可读：{type(error).__name__}") from None
@@ -101,13 +115,13 @@ def recover_profile(
     if _user_version(database) != expected_from:
         raise RecoveryError("verify", "恢复结果的数据库版本与旧版本不一致")
 
-    backup_db = manifest.root / "profile_core" / "config" / "quantide.db"
+    backup_db = backup_root / "profile_core" / "config" / "quantide.db"
     restored_orders = _orders(database)
     if _orders(backup_db) != restored_orders:
         raise RecoveryError("verify", "恢复的业务数据与备份不一致")
     return RecoveredProfile(
-        config_home=restored.config_home,
-        data_home=restored.data_home,
+        config_home=config_home,
+        data_home=data_home,
         db_schema=expected_from,
         orders=restored_orders,
     )

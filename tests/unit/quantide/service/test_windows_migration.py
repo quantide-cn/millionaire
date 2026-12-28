@@ -1038,3 +1038,20 @@ def test_migrate_upgrade_entrypoint_refuses_recovery_without_old_runtime(
     # stop is called for the old service, and again to stop the new one.
     assert calls.count("stop") == 2
     assert _user_version(profile / "quantide.db") == 2
+
+
+def test_retry_recovery_uses_new_target_preserving_failed_attempt(tmp_path: Path):
+    plan = _plan(tmp_path)
+    windows_migration._cold_backup(plan)
+    root = tmp_path / "recovery"
+    first = root / plan.candidate_version
+    first.mkdir(parents=True)
+    marker = first / "evidence"
+    marker.write_text("keep")
+    rebuilt = windows_migration._rebuild_recovered_profile(
+        plan, _recovery_for(FakeService()), root, 1
+    )
+    assert rebuilt.db_schema == 1
+    assert rebuilt.config_home.is_relative_to(root)
+    assert not rebuilt.config_home.is_relative_to(first)
+    assert marker.read_text() == "keep"

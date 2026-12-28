@@ -149,7 +149,7 @@ class StrategySession:
             now.date()
         ):
             self.manager._sync_strategy_data_alarm(
-                self.runtime, True, reason="持仓或标的复权因子尚未就绪"
+                self.runtime, True, reason="持仓复权因子尚未就绪"
             )
         return False
 

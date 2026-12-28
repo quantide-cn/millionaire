@@ -396,3 +396,35 @@ def test_paper_deployment_distinguishes_source_demand_and_wait(account):
     assert "等待当日" in _paper_feed_notice(req, account.rt)
     account.demand.close()
     assert "尚未覆盖" in _paper_feed_notice(req, account.rt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", ["formal"], indirect=True)
+async def test_unheld_subscriber_gap_does_not_block_ready_open_order(
+    account, monkeypatch, tmp_path
+):
+    from quantide.core.errors import TradeError
+    from quantide.data.opening_factors import opening_factors
+
+    monkeypatch.setattr(opening_factors, "_root", tmp_path / "factors")
+    monkeypatch.setattr(opening_factors, "_cache", {})
+    a = account
+    other = "300114.SZ"
+    a.rt.symbols = [S, other]
+    enqueue(a)
+    a.demand.refresh()
+    assert {S, other} <= a.demand.symbols
+    push("tencent", a.hub, OPEN, monkeypatch)
+    opening_factors.publish(
+        OPEN.date(), pd.DataFrame([dict(asset=S, date=OPEN.date(), adjust=4.0)])
+    )
+    assert a.demand.factors_ready()
+    with pytest.raises(TradeError):
+        a.h.port.require_factors(other)
+    assert await a.mgr.process_next_open_intents("r", OPEN) == 1
+    assert [fill.asset for fill in a.h.query_trades()] == [S]
+    opening_factors.publish(
+        OPEN.date(), pd.DataFrame([dict(asset=other, date=OPEN.date(), adjust=2.0)])
+    )
+    a.h.port.require_factors(other)
+    assert await a.mgr.process_next_open_intents("r", OPEN) == 0
