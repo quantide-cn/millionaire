@@ -25,6 +25,7 @@ from quantide.data.fetchers.baostock_session import (
     baostock_batch,
     borrow_session,
     close_sdk_socket,
+    sdk_login_socket,
     user_socket_lock,
 )
 from quantide.data.fetchers.budget import SOURCE_ERROR_LABELS, DataSourceErrorKind
@@ -112,7 +113,8 @@ class BaostockMinuteFetcher:
         for attempt in range(retries + 1):
             self._budget.consume(login=True, probe=probe)
             try:
-                result = bs.login()
+                with sdk_login_socket():
+                    result = bs.login()
                 code = response_code(result, "login")
             except OSError:
                 code = ""

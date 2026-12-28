@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 import baostock as bs
 import baostock.common.context as sdk
+import baostock.util.socketutil as transport
 import pytest
 
 from quantide.data.datasets.builtin import BAOSTOCK_PROVIDER
@@ -17,6 +19,7 @@ from quantide.data.datasets.errors import RateLimitedError
 from quantide.data.datasets.ports import DatasetRequest
 from quantide.data.fetchers import baostock_budget as budget
 from quantide.data.fetchers import baostock_minute as source
+from quantide.data.fetchers import baostock_session as sessions
 from quantide.data.fetchers.baostock_session import baostock_batch
 from quantide.data.fetchers.budget import classify_source_error, source_error_kind
 from quantide.service.baostock_usage import read_local_usage
@@ -24,6 +27,54 @@ from quantide.service.baostock_usage import read_local_usage
 DAY = dt.date(2026, 12, 25)
 SH = "600000.SH"
 SZ = "000001.SZ"
+
+
+def _fake_transport(monkeypatch, conn):
+    monkeypatch.setattr(
+        sessions,
+        "socket",
+        SimpleNamespace(
+            socket=Mock(return_value=conn), AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
+        ),
+    )
+
+
+@pytest.mark.parametrize("last", [b"", TimeoutError()])
+def test_real_sdk_stops_on_truncated_reply_and_restores_factory(monkeypatch, last):
+    conn = Mock()
+    conn.recv.side_effect = [b"partial", last]
+    _fake_transport(monkeypatch, conn)
+    monkeypatch.setattr(sdk, "default_socket", None, raising=False)
+    monkeypatch.setattr(sdk, "user_id", "", raising=False)
+    original = transport.socket
+    default = socket.getdefaulttimeout()
+    with sessions.sdk_login_socket():
+        res = bs.login()
+    assert res.error_code == "10002007"
+    assert transport.socket is original and socket.getdefaulttimeout() == default
+    assert conn.settimeout.call_args_list[0].args == (sessions.RESPONSE_TIMEOUT,)
+    conn.sendall.assert_called_once()
+    assert conn.recv.call_count == 2
+    conn.close.assert_called_once()
+
+
+def test_response_deadline_survives_drip_feed_and_resets_each_request(monkeypatch):
+    conn = Mock()
+    _fake_transport(monkeypatch, conn)
+    monkeypatch.setattr(
+        sessions, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 1, 40, 41, 71]))
+    )
+    conn.recv.return_value = b"chunk"
+    with sessions.sdk_login_socket():
+        sock = transport.socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    for _ in range(2):
+        assert sock.send(b"ping") == 4
+        assert sock.recv(8192) == b"chunk"
+        assert conn.settimeout.call_args.args == (29,)
+    with pytest.raises(TimeoutError):
+        sock.recv(8192)
+    assert conn.recv.call_count == 2
+    conn.close.assert_called_once()
 
 
 class _Clock:

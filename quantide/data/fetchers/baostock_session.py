@@ -1,10 +1,12 @@
 """Keep the BaoStock SDK's single global socket under one owner, including retries."""
 
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from importlib import import_module
+from types import SimpleNamespace
 
 from filelock import FileLock
 
@@ -13,6 +15,60 @@ from quantide.config.paths import temporary_runtime_dir
 _LOCAL = threading.local()
 MAX_BATCH_QUERIES = 32
 MAX_BATCH_SECONDS = 30.0
+RESPONSE_TIMEOUT = 30.0
+
+
+class _SessionSocket:
+    """Bound each SDK message, including paginated responses and logout."""
+
+    def __init__(self, family: int, kind: int) -> None:
+        self._conn = socket.socket(family, kind)
+        self._conn.settimeout(RESPONSE_TIMEOUT)
+        self._deadline = 0.0
+
+    def connect(self, address: tuple[str, int]) -> None:
+        self._conn.connect(address)
+
+    def send(self, data: bytes) -> int:
+        self._deadline = time.monotonic() + RESPONSE_TIMEOUT
+        self._conn.settimeout(RESPONSE_TIMEOUT)
+        self._conn.sendall(data)
+        return len(data)
+
+    def recv(self, size: int) -> bytes:
+        # SDK 0.9.4 loops until a delimiter, even on EOF. A per-read timeout
+        # alone would still let a partial response hold the sync lock forever.
+        try:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("BaoStock response deadline exceeded")
+            self._conn.settimeout(remaining)
+            block = self._conn.recv(size)
+            if not block:
+                raise ConnectionError("BaoStock closed an incomplete response")
+            return block
+        except OSError:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+@contextmanager
+def sdk_login_socket() -> Iterator[None]:
+    """Scope the factory to SDK login under the existing single-session lock."""
+    transport = vars(import_module("baostock.util.socketutil"))
+    original = transport["socket"]
+    # BaoStock constructs the socket internally and exposes no timeout option.
+    # Replace only its local module reference, never socket.socket or process defaults.
+    transport["socket"] = SimpleNamespace(
+        socket=_SessionSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
+    )
+    try:
+        yield
+    finally:
+        transport["socket"] = original
 
 
 def user_socket_lock() -> FileLock:
