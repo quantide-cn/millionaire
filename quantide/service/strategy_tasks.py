@@ -30,7 +30,12 @@ from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay, process_open_orders, save_open_state
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
-from quantide.service.strategy_close_reconciliation import canonical_bars, reconcile_close_rows
+from quantide.service.strategy_close_reconciliation import (
+    already_reconciled,
+    canonical_bars,
+    missing_fill_bar,
+    reconcile_close_rows,
+)
 from quantide.service.strategy_signals import (
     FAILED,
     SHADOW,
@@ -193,8 +198,10 @@ def _record_close_event(
 
     detail = (
         "；".join(
+            f"{'仿真' if item.get('source') == 'actual' else '影子'} "
             f"{item['asset']} 成交 {item['stored_price']:.4f}，"
-            f"日线{fill_field} {item['canonical_price']:.4f}"
+            f"日线{fill_field} {item['canonical_price']:.4f}，"
+            f"费用差 {item.get('fee_delta', 0):+.4f}，现金调整 {item.get('cash_delta', 0):+.4f}"
             for item in details[:12]
         )
         or f"仿真与影子净值差 {nav_gap:.2f}"
@@ -268,8 +275,7 @@ class StrategyTaskManager:
 
     def _sync_runtime(self, rid: str, after_close: bool) -> bool:
         if after_close:
-            self.run_eod(rid)
-            return True
+            return self.run_eod(rid)
         return rid in self._next_open_attached and self.recover_daily(rid)
 
     def _needs_sync(self, rid: str, payload: dict[str, Any], day: datetime.date) -> bool:
@@ -517,12 +523,21 @@ class StrategyTaskManager:
             if trade_frame is not None and not trade_frame.is_empty():
                 trades = trade_frame.to_dicts()
         except Exception as exc:
-            logger.debug("实际成交明细读取失败 {}：{}", runtime.runtime_id, exc)
+            logger.warning("实际成交明细读取失败 {}：{}", runtime.runtime_id, exc)
+            return False
         values = {
             "nav": float(getattr(asset, "total", 0) or 0),
             "cash": float(getattr(asset, "cash", 0) or 0),
             "market_value": float(getattr(asset, "market_value", 0) or 0),
         }
+        if str(getattr(runtime, "interval", "1d")) == "1d" and already_reconciled(
+            tracking_store.latest_daily(runtime.runtime_id, "actual"),
+            day,
+            values["cash"],
+            positions,
+            trades,
+        ):
+            return True
         tracking_store.save_daily(
             runtime_id=runtime.runtime_id,
             portfolio_id=runtime.portfolio_id,
@@ -534,12 +549,12 @@ class StrategyTaskManager:
         )
         return True
 
-    def _reconcile_close(self, runtime: StrategyRuntime, day: datetime.date) -> None:
+    def _reconcile_close(self, runtime: StrategyRuntime, day: datetime.date) -> bool:
         """Repair end-of-day tracking values after the raw daily bar is ready."""
         actual = tracking_store.latest_daily(runtime.runtime_id, "actual")
         shadow = tracking_store.latest_daily(runtime.runtime_id, "dry_run")
         if not actual or not shadow:
-            return
+            return False
         # The account keeps uncorrected execution cash. The daily comparison may
         # already include the prior correction after a retry or service restart.
         state = tracking_store.get_shadow_state(runtime.runtime_id)
@@ -552,22 +567,23 @@ class StrategyTaskManager:
         rows = (actual, shadow)
         # A delayed replay must leave a gap, never revalue yesterday's positions as today.
         if any(row["date"] != day.isoformat() for row in rows):
-            return
+            return False
         assets = _close_assets(rows)
-        if not assets:
-            return
         try:
-            bars = _close_bars(day, assets)
+            bars = _close_bars(day, assets) if assets else {}
         except Exception as exc:
             logger.warning("收盘校正读取日线失败 {} {}：{}", runtime.runtime_id, day, exc)
-            return
-        if not bars:
-            return
+            return False
+        if assets and not bars:
+            return False
         fill_field = "open" if _attach_execution_plan(runtime).queued else "close"
+        if missing_fill_bar(rows, bars, fill_field):
+            return False
         with tracking_store.transaction() as tx:
             outcome = reconcile_close_rows(tx, runtime, day, rows, bars, fill_field)
         if outcome is not None:
             _record_close_event(runtime, day, fill_field, *outcome)
+        return True
 
     @staticmethod
     def _shadow_decision_moment(plan: Any, day: datetime.date) -> datetime.datetime:
@@ -706,27 +722,27 @@ class StrategyTaskManager:
         except Exception as exc:
             logger.warning("早盘模型兜底失败 {}: {}", runtime.runtime_id, exc)
 
-    def run_eod(self, runtime_id: str) -> None:
+    def run_eod(self, runtime_id: str) -> bool:
         runtime = self._runtime(runtime_id)
         if runtime is None or runtime.status != "running":
-            return
+            return False
         day = self._trading_day()
         if day is None:
-            return
+            return False
         if str(getattr(runtime, "interval", "1d")) == "30m":
             self.run_30m(runtime_id)
             self._actual_snapshot(runtime, day)
             self._save_intraday_daily_summary(runtime, day)
             self._ensure_model(runtime, day)
             tracking_store.update_run(runtime_id, bar_interval="30m")
-            return
+            return True
         if str(getattr(runtime, "interval", "1d")) != "1d":
-            return
+            return False
         actual_written = self._actual_snapshot(runtime, day)
         self._replay_through(runtime, day)
-        if actual_written:
-            self._reconcile_close(runtime, day)
+        reconciled = actual_written and self._reconcile_close(runtime, day)
         self._ensure_model(runtime, day)
+        return reconciled
 
     def run_morning(self, runtime_id: str) -> None:
         runtime = self._runtime(runtime_id)

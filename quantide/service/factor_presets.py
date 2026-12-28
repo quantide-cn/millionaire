@@ -15,6 +15,7 @@ from quantide.audit.models import canonical_hash
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import atomic_path, write_json
 from quantide.core.market_time import market_now
+from quantide.factors.alpha import FEATURE_COLS
 from quantide.factors.registry import (
     all_factor_ids,
     cross_interval_alignment_rule,
@@ -497,17 +498,9 @@ EXAMPLE_PRESETS: tuple[ExamplePreset, ...] = (
         preset_id="ml_stock_selection_daily",
         name="机器学习选股",
         description=(
-            "通用日线选股示例：用一组覆盖趋势、量价与反转的默认因子训练模型，"
-            "按预测分数排序。周期为日线；可替换成自己的因子后重新回测。"
+            "用全部内置日线因子训练模型，按预测分数选股。可另存为自己的组合，调整因子后重新回测。"
         ),
-        features=(
-            "ma20_slope",
-            "ma10_slope",
-            "bias_20",
-            "rs_board_20d",
-            "rev_5d_shrink_vol",
-            "clv_money_flow",
-        ),
+        features=tuple(FEATURE_COLS),
     ),
     ExamplePreset(
         preset_id="momentum_trend_reversal",

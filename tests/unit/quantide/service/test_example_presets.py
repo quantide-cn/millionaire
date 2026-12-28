@@ -63,3 +63,47 @@ def test_saving_the_generic_example_keeps_its_display_name(preset_home: Path) ->
 
     assert saved.name == "机器学习选股"
     assert load_preset("ml_stock_selection_daily").preset_hash == saved.preset_hash
+
+
+def test_generic_example_uses_all_daily_builtins_in_catalog_order(preset_home):
+    from quantide.factors.alpha import FEATURE_GROUPS
+
+    daily = tuple(name for group in FEATURE_GROUPS.values() for name in group)
+    assert len(daily) == len(set(daily)) > 6
+    selected = factor_presets.resolve_preset_selection("example:ml_stock_selection_daily")
+    assert selected.features == daily
+    assert selected.to_config()["features"] == list(daily)
+    saved = factor_presets.copy_example_preset("ml_stock_selection_daily")
+    assert load_preset(saved.preset_id).features == daily
+    assert factor_presets.load_example_preset("momentum_trend_reversal").features == (
+        "sharpe_mom_20d",
+        "ma20_slope",
+        "bias_5",
+        "rev_5d_shrink_vol",
+    )
+
+
+def test_daily_example_reaches_lightgbm_and_selects_stocks(monkeypatch):
+    from quantide.factors.alpha import FEATURE_COLS
+    from quantide.service.strategy_engine import build_bundle
+    from quantide.service.strategy_parity import parity_report, shadow_report
+    from quantide.strategies.example import _ml_support
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    original = _ml_support._fit_lightgbm
+    fitted = []
+
+    def observe_fit(x_train, y_train, *, seed=42):
+        model = original(x_train, y_train, seed=seed)
+        fitted.append((len(y_train), model.n_features_in_))
+        return model
+
+    monkeypatch.setattr(_ml_support, "_fit_lightgbm", observe_fit)
+    selected = factor_presets.resolve_preset_selection("example:ml_stock_selection_daily")
+    request = build_bundle(LightGBM1DStrategy, config=selected.to_config()).request
+    parity = parity_report(LightGBM1DStrategy, request)
+    shadow = shadow_report(LightGBM1DStrategy, request)
+    assert fitted and all(n >= 30 and width == len(FEATURE_COLS) for n, width in fitted), fitted
+    assert parity.backtest and parity.identical, parity.as_dict()
+    assert shadow.ran and shadow.decisions and shadow.fills, shadow.as_dict()
+    assert len(shadow.fills) == len(parity.paper)

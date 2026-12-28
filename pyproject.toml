@@ -9,7 +9,6 @@ authors = ["Aaron Yang <aaron_yang@jieyu.ai>"]
 readme = "README.md"
 license = "MIT"
 classifiers=[
-    'Development Status :: 2 - Pre-Alpha',
     'Intended Audience :: Developers',
     'License :: OSI Approved :: MIT License',
     'Natural Language :: English',
