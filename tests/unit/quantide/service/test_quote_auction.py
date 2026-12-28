@@ -155,14 +155,7 @@ def test_reschedule_preserves_last_result_and_rotates_only_on_next_response(db, 
     path = ai_quote_tools.draft_path(ID)
     source = path.read_text()
     manager = obs.Observation()
-    now = OPEN
-
-    def finish_day(_seconds):
-        nonlocal now
-        now = _time(15, 30)
-
-    monkeypatch.setattr(obs, "market_now", lambda: now)
-    monkeypatch.setattr(manager._stop, "wait", finish_day)
+    monkeypatch.setattr(obs, "market_now", lambda: OPEN)
     monkeypatch.setattr(obs, "_next_day", lambda _: DATE)
     monkeypatch.setattr(manager, "_start", manager._observe)
     monkeypatch.setattr(quote_transport, "_get", lambda *_: b"unreadable-response")
