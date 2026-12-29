@@ -13,11 +13,28 @@ from quantide.service import shadow_broker
 from quantide.service import strategy_tasks as tasks
 from quantide.service.discovery import strategy_loader
 from quantide.service.runtime_models import StrategyRuntime
+from quantide.service.strategy_close_reconciliation import already_reconciled
 from quantide.service.strategy_runtime import StrategyRuntimeManager
 from quantide.service.strategy_tracking import TrackingStore
 from quantide.web.pages.tracking import _tracking_series
 from tests.unit.quantide.service import test_daily_close_recovery as tc
 from tests.unit.quantide.service.test_trading_day_replay import _queue
+
+
+def test_restart_position_order_does_not_invalidate_daily_reconciliation():
+    positions = [
+        {"asset": "301049.SZ", "shares": 1800, "avail": 1800},
+        {"asset": "000888.SZ", "shares": 9400, "avail": 9400},
+    ]
+    trades = [{"asset": "301049.SZ"}, {"asset": "000888.SZ"}]
+    row = dict(date=tc.DAY.isoformat(), raw_cash=1000, positions=positions, trades=trades)
+    restored = positions[::-1]
+    assert already_reconciled(row, tc.DAY, 1000, restored, trades)
+    assert not already_reconciled(row, tc.DAY, 1000, restored, trades[::-1])
+    assert not already_reconciled(row, tc.DAY, 1000, restored + restored[:1], trades)
+    changed = [dict(restored[0], avail=0), restored[1]]
+    assert not already_reconciled(row, tc.DAY, 1000, changed, trades)
+    assert positions[0]["asset"] == "301049.SZ"
 
 
 class Hold:

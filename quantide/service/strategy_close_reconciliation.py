@@ -43,6 +43,11 @@ def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
+def _positions_by_asset(positions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ignore broker iteration order when comparing holdings after a restart."""
+    return sorted(positions, key=lambda position: position["asset"])
+
+
 def already_reconciled(
     previous: dict[str, Any] | None,
     day: datetime.date,
@@ -55,7 +60,8 @@ def already_reconciled(
         previous
         and previous["date"] == day.isoformat()
         and previous.get("raw_cash") == cash
-        and previous.get("positions") == json.loads(json.dumps(positions, default=str))
+        and previous.get("positions") is not None
+        and _positions_by_asset(previous["positions"]) == _positions_by_asset(positions)
         and previous.get("trades") == json.loads(json.dumps(trades, default=str))
     )
 
