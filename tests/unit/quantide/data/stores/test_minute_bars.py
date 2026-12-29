@@ -132,3 +132,27 @@ def test_dates_index_is_isolated_between_stores(tmp_path, calendar):
     )
     assert daily.end == datetime.date(2024, 1, 2)
     assert minute.end == datetime.date(2024, 1, 3)
+
+
+def test_legacy_quiet_rows_require_confirmed_suspension(tmp_path, calendar):
+    from quantide.service.minute_gaps import record_suspensions
+
+    asset = "600519.SH"
+    day = datetime.date(2024, 1, 2)
+    following = datetime.date(2024, 1, 3)
+    store = MinuteBarsStore(tmp_path / "minute", calendar)
+    legacy = _minute_frame().with_columns(
+        pl.when(pl.col("date").dt.date() == day)
+        .then(0.0)
+        .otherwise(pl.col(col))
+        .alias(col)
+        for col in ("amount", "volume")
+    )
+    store.append_data(legacy)
+    assert store.get([asset], day, day).height == 2
+    record_suspensions(store, asset, day, following, {day, following})
+    assert store.get([asset], day, day).is_empty()
+    assert store.get(eager_mode=False).collect().height == 1
+    assert store.available_sessions([asset], day, following) == {asset: {following}}
+    record_suspensions(store, asset, day, following, set())
+    assert store.get().height == 3

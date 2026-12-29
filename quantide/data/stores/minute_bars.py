@@ -16,6 +16,7 @@ import polars as pl
 
 from quantide.data.models.calendar import Calendar
 from quantide.data.stores.bar_store import BarStore
+from quantide.data.stores.minute_suspensions import visible_minutes
 
 
 class MinuteBarsStore(BarStore):
@@ -49,7 +50,9 @@ class MinuteBarsStore(BarStore):
         Returns:
             pl.DataFrame 或 pl.LazyFrame，列：date, asset, open, high, low, close, volume, amount
         """
-        return self._read_bars(assets, start, end, eager_mode, full_day=True)
+        raw = self._read_bars(assets, start, end, False, full_day=True)
+        frame = visible_minutes(raw, self._store_path)
+        return frame.collect() if eager_mode else frame
 
     def fetch(  # type: ignore[override]
         self,
@@ -70,7 +73,8 @@ class MinuteBarsStore(BarStore):
         if lazy is None:
             return {}
         df = (
-            lazy.with_columns(pl.col("date").cast(pl.Date))
+            visible_minutes(lazy, self._store_path)
+            .with_columns(pl.col("date").cast(pl.Date))
             .group_by("asset")
             .agg(pl.col("date").max().alias("last"))
             .collect()
@@ -97,7 +101,8 @@ class MinuteBarsStore(BarStore):
         if lazy is None:
             return {}
         frame = (
-            lazy.with_columns(pl.col("date").cast(pl.Date))
+            visible_minutes(lazy, self._store_path)
+            .with_columns(pl.col("date").cast(pl.Date))
             .filter(pl.col("date") >= start, pl.col("date") <= end)
             .filter(pl.col("asset").is_in(list(assets)))
             .select(["asset", "date"])

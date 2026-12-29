@@ -356,16 +356,10 @@ def _minute_stage_windows(
     epoch: datetime.date,
     end: datetime.date,
 ) -> tuple[BackfillWindow, ...]:
-    """Return the missing minute backlog as its own independent work item.
+    """Plan the saved minute range independently of daily coverage.
 
-    The minute stage is not a function of daily/daily_basic/index coverage, so
-    an interrupted minute download must keep producing a window even when every
-    daily dataset is complete; otherwise the next run reports "data complete"
-    and never retries the remaining minute slots.  The scan range is the saved
-    mode's resolved window (recent one year clipped to the floor), *not* the
-    whole history, so planning and execution cover the same sessions.  A scan
-    failure is raised, not swallowed, so the run reports the failure instead of
-    claiming completeness.
+    Retry interrupted downloads even after daily history is complete.
+    Propagate scan errors so a failed check cannot claim full coverage.
     """
     from quantide.service.minute30_plan import saved_minute_sync_fields
     from quantide.service.minute_gaps import missing_minute_windows
@@ -685,17 +679,26 @@ def _failed_datasets(window: BackfillWindow, result: Any) -> tuple[tuple[str, ..
 
 
 def _record_backfill_failure(window: BackfillWindow, result: Any, budget: Any) -> str:
-    from quantide.data.fetchers.budget import DataSourceErrorKind, retryable
+    from quantide.data.fetchers.budget import DataSourceErrorKind, NoQuotaBudget, retryable
+    from quantide.data.models.sync_task import DataSyncTask
     from quantide.service.data_gaps import record_data_gap
+    from quantide.service.minute_coverage import MINUTE_GAP_CODE
 
     error = str(result.error or result.message) if result else "数据维护失败"
-    from quantide.data.fetchers.budget import NoQuotaBudget
-    from quantide.data.models.sync_task import DataSyncTask
-
     datasets, source = _failed_datasets(window, result)
     if isinstance(result, DataSyncTask):
         for completed in set(result.stage_list()).intersection(window.datasets):
             _resolve_gap(completed, window)
+    if datasets == ("minute_bars",) and error.startswith(f"[{MINUTE_GAP_CODE}] "):
+        record_data_gap(
+            dataset="minute_bars",
+            start=window.start,
+            end=window.end,
+            reason_code=MINUTE_GAP_CODE,
+            source=source,
+            retryable=True,
+        )
+        return "skip"
     if datasets == ("minute_bars",) and source != get_settings().data_source:
         budget = NoQuotaBudget(source)
     kind = budget.classify(error)

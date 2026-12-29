@@ -293,10 +293,10 @@ def classify_source_error(error: BaseException | str) -> DataSourceErrorKind:
         if kind is not None:
             return kind
     text = str(error).casefold()
-    # Recover the stable kind persisted by BaostockThrottledError, before generic
+    # Recover the stable kind persisted by minute sync errors, before generic
     # text rules can misread a numeric vendor code containing e.g. "429".
-    if text.startswith("[baostock:"):
-        kind_name, sep, _ = text.removeprefix("[baostock:").partition("] ")
+    if text.startswith(("[baostock:", "[source:")):
+        kind_name, sep, _ = text.partition(":")[2].partition("] ")
         if sep and kind_name in DataSourceErrorKind:
             return DataSourceErrorKind(kind_name)
         return DataSourceErrorKind.UNKNOWN
