@@ -65,16 +65,17 @@ def test_explicit_suspensions_and_listing_boundaries(market, tmp_path):
     record_suspensions(market, ASSET, DAYS[0], DAYS[1], DAYS[:2])
     seed_minute30(tmp_path, bars(DAYS[0]))
     report = mi.check_minute_integrity(DAYS[0], DAYS[-1], "all_shsz", "")
-    assert (report.assets, report.suspended, report.absent, report.abnormal) == (2, 1, 4, 1)
+    assert (report.assets, report.suspended, report.absent, report.abnormal) == (2, 1, 3, 1)
     assert "冲突" in report.examples[-1].reason
-    assert {x.day for x in report.examples if x.asset == "000001.SZ"} == set(DAYS[1:3])
+    assert {x.day for x in report.examples if x.asset == "000001.SZ"} == {DAYS[1]}
 
 
 def test_empty_store_and_unpublished_session_do_not_claim_completeness(market, monkeypatch):
     monkeypatch.setattr(mi, "market_now", lambda: dt.datetime(2024, 1, 5, 17, 29))
     report = mi.check_minute_integrity(DAYS[0], DAYS[-1], "example_pool", "")
     assert report.last == DAYS[-2] and report.assets == 30
-    assert report.absent == 89 and not report.complete and len(report.examples) == 20
+    expected = 29 * 3 + 1  # One asset only trades on the day before its delisting.
+    assert report.absent == expected and not report.complete and len(report.examples) == 20
     with pytest.raises(ValueError, match="入库时间"):
         mi.check_minute_integrity(DAYS[-1], DAYS[-1], "example_pool", "")
     with pytest.raises(ValueError, match="交易日历"):

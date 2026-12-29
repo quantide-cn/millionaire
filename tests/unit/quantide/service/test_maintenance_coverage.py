@@ -239,3 +239,32 @@ def test_upgrade_does_not_refetch_or_confirm_intervening_complete_day(monkeypatc
     monkeypatch.setattr(service, "_resolve_gap", lambda *_: None)
     assert service._confirm_upgrade(window) == "ok"
     assert checked == [first, last]
+
+
+def test_minute_coverage_gap_is_retryable_and_allows_next_window(monkeypatch):
+    from unittest.mock import Mock
+
+    from quantide.data.fetchers.budget import NoQuotaBudget
+    from quantide.data.models.sync_task import DataSyncTask
+    from quantide.service import maintenance
+    from quantide.service.data_backfill import BackfillWindow
+
+    current = datetime.date(2026, 12, 28)
+    previous = datetime.date(2026, 11, 30)
+    windows = [BackfillWindow(day, day, "minute", ("minute_bars",)) for day in (current, previous)]
+    task = DataSyncTask(status="failed", error="[minute_coverage_gap] 688496.SH")
+    record = Mock()
+    monkeypatch.setattr("quantide.service.data_gaps.record_data_gap", record)
+    monkeypatch.setattr(
+        "quantide.service.minute_backfill._minute_source_scope",
+        lambda *_: ("baostock", None, set(), set()),
+    )
+    budget = NoQuotaBudget("baostock")
+    outcome = maintenance._record_backfill_failure(windows[0], task, budget)
+    run = Mock(side_effect=[outcome, "ok"])
+    monkeypatch.setattr(maintenance, "_run_backfill_window", run)
+    assert maintenance._run_backfill_windows(windows) == (1, 1, "")
+    assert record.call_args.kwargs["retryable"]
+    assert record.call_args.kwargs["reason_code"] == "minute_coverage_gap"
+    task.error = "disk write failed"
+    assert maintenance._record_backfill_failure(windows[0], task, budget).startswith("unknown:")

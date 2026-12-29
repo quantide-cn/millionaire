@@ -14,6 +14,12 @@ from quantide.core.enums import FrameType
 from quantide.core.market_time import market_now
 from quantide.data.fetchers.baostock_session import baostock_batch
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
+from quantide.service.minute_coverage import (
+    MINUTE_GAP_CODE,
+    MinuteCoverageGap,
+    require_minute_coverage,
+    without_placeholder_days,
+)
 
 MINUTE_HISTORY_START = datetime.date(2020, 1, 2)
 MINUTE_HISTORY_READY_TIME = datetime.time(17, 30)
@@ -124,10 +130,11 @@ def _date_value(value: Any) -> datetime.date | None:
 def asset_interval(
     metadata: dict[str, Any], start: datetime.date, end: datetime.date
 ) -> tuple[datetime.date, datetime.date]:
-    """Clip a source request to the security's documented listing lifetime."""
+    """Match daily coverage: listing is inclusive, delisting is exclusive."""
+    delisted = _date_value(metadata.get("delist_date"))
     return (
         max(start, _date_value(metadata.get("list_date")) or start),
-        min(end, _date_value(metadata.get("delist_date")) or end),
+        min(end, delisted - datetime.timedelta(days=1)) if delisted else end,
     )
 
 
@@ -199,20 +206,27 @@ def _inactive_session_evidence(
     return suspended
 
 
-def _raise_if_auth_error(errors: Iterable[Any]) -> None:
+def _raise_if_batch_error(errors: Iterable[Any]) -> None:
     from quantide.data.fetchers.budget import (
+        BATCH_FATAL_KINDS,
+        SOURCE_ERROR_LABELS,
         DataSourceErrorKind,
         SourceSyncError,
         source_error_kind,
     )
 
     for item in errors:
-        msg = item[2] if len(item) > 2 else item[-1]
-        if source_error_kind(msg) is DataSourceErrorKind.AUTH_ERROR:
-            raise SourceSyncError(
-                f"分钟同步中止（账户鉴权失败）：{msg}",
-                kind=DataSourceErrorKind.AUTH_ERROR,
+        kind = source_error_kind(item[2] if len(item) > 2 else item[-1])
+        if kind in BATCH_FATAL_KINDS or kind in {
+            DataSourceErrorKind.RATE_LIMITED,
+            DataSourceErrorKind.TRANSIENT,
+        }:
+            label = (
+                "账户鉴权失败"
+                if kind is DataSourceErrorKind.AUTH_ERROR
+                else SOURCE_ERROR_LABELS[kind]
             )
+            raise SourceSyncError(f"[source:{kind.value}] 分钟同步中止（{label}）", kind=kind)
 
 
 def _daily_cutoff(params: _BackfillParams, now: datetime.datetime) -> datetime.datetime | None:
@@ -237,6 +251,7 @@ class MinuteBackfill:
     ) -> None:
         from quantide.data import get_minute_bars_store
 
+        self._gaps: list[str] = []
         self.params = params
         self.cancel = cancel
         self._yield_at = _daily_cutoff(params, market_now())
@@ -274,6 +289,7 @@ class MinuteBackfill:
         )
         if not pending:
             return
+        self._gaps.clear()
         failures = 0
         try:
             with baostock_batch():
@@ -289,6 +305,11 @@ class MinuteBackfill:
         finally:
             if hasattr(fetcher, "close"):
                 fetcher.close()
+        if failures and failures == len(self._gaps):
+            sample = "、".join(self._gaps[:5])
+            raise MinuteCoverageGap(
+                f"[{MINUTE_GAP_CODE}] 分钟回补有 {failures} 只标的失败（{sample}），保留缺口待重试"
+            )
         if failures:
             raise RuntimeError(f"分钟回补有 {failures} 只标的失败，未覆盖的内存数据予以保留")
 
@@ -307,8 +328,6 @@ class MinuteBackfill:
 
         if market_of(asset) in provider_owned_markets("bars:30m"):
             return
-        if not frame.empty and set(frame["asset"]) != {asset}:
-            raise RuntimeError(f"分钟源返回了不匹配的标的: {asset}")
         if not frame.empty:
             self.store.append_data(_to_minute_bars_frame(frame))
         record_suspensions(self.store, asset, start, end, inactive)
@@ -320,21 +339,25 @@ class MinuteBackfill:
         from quantide.data.fetchers.baostock_minute import BaostockThrottledError
         from quantide.data.fetchers.budget import SourceSyncError
         from quantide.data.models.calendar import calendar
-        from quantide.service.minute_coverage import require_minute_coverage
 
         try:
             frame, errors = adapter.fetch_minute_bars(
                 asset, start, end, period=self.period, count=100000
             )
             if errors:
-                _raise_if_auth_error(errors)
+                _raise_if_batch_error(errors)
                 raise RuntimeError(str(errors))
+            if not frame.empty and set(frame["asset"]) != {asset}:
+                raise RuntimeError(f"分钟源返回了不匹配的标的: {asset}")
+            frame = without_placeholder_days(frame)
             inactive = _inactive_session_evidence(adapter, asset, frame, start, end, self.period)
             require_minute_coverage(frame, start, end, self.period, calendar, inactive)
             self._persist_asset_result(asset, start, end, frame, inactive)
         except (BaostockThrottledError, SourceSyncError):
             raise
         except Exception as exc:
+            if isinstance(exc, MinuteCoverageGap):
+                self._gaps.append(asset)
             logger.warning("分钟回补失败 {}: {}", asset, exc)
             return False
         return True

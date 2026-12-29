@@ -1,11 +1,36 @@
 """Coverage evidence required before discarding in-memory minute bars."""
 
 import datetime
+import math
 from collections.abc import Collection
 
 import pandas as pd
 
 from quantide.data.coverage import _SessionCalendar, trading_sessions
+
+MINUTE_GAP_CODE = "minute_coverage_gap"
+
+
+class MinuteCoverageGap(RuntimeError):
+    """An incomplete asset interval that does not block independent windows."""
+
+
+def without_placeholder_days(frame: pd.DataFrame) -> pd.DataFrame:
+    """Remove no-turnover days with zero OHLC rows before asking for suspension evidence.
+
+    A final flat close can accompany seven all-zero bars. Keep real sessions,
+    including individual quiet intervals, and never infer tradestatus here.
+    """
+    prices = ["open", "high", "low", "close"]
+    if frame.empty or not {"volume", "amount", *prices}.issubset(frame.columns):
+        return frame
+    if not frame["open"].eq(0).any():
+        return frame
+    dates = pd.to_datetime(frame["date"]).dt.date
+    zero = frame[prices].eq(0).all(axis=1)
+    quiet = frame[["volume", "amount"]].eq(0).all(axis=1)
+    placeholder = zero.groupby(dates).transform("any") & quiet.groupby(dates).transform("all")
+    return frame.loc[~placeholder].copy()
 
 
 def _require_session_minutes(
@@ -26,7 +51,7 @@ def _require_session_minutes(
         raise RuntimeError(f"分钟线包含请求区间之外的日期: {extra_days[:5]}")
     missing = [day for day in expected if counts.get(day, 0) != per_session]
     if missing:
-        raise RuntimeError(f"分钟线缺失或不完整的交易日: {missing[:5]}")
+        raise MinuteCoverageGap(f"分钟线缺失或不完整的交易日: {missing[:5]}")
     for day in expected:
         actual = set(dates[dates.dt.date == day])
         required_times = {
@@ -40,7 +65,9 @@ def _require_session_minutes(
             raise RuntimeError(f"分钟线时间戳不符合收盘边界: {day}")
     required = frame[["open", "high", "low", "close"]]
     if required.isna().any().any():
-        raise RuntimeError("分钟线价格包含空值")
+        raise MinuteCoverageGap("分钟线价格包含空值")
+    if not (required.gt(0) & required.lt(math.inf)).all().all():
+        raise MinuteCoverageGap("分钟线价格必须为正且有限")
 
 
 def missing_minute_sessions(
@@ -74,5 +101,5 @@ def require_minute_coverage(
     if frame is None or frame.empty:
         if not expected:
             return
-        raise RuntimeError("分钟源未提供覆盖证据")
+        raise MinuteCoverageGap("分钟源未提供覆盖证据")
     _require_session_minutes(frame, inactive_dates, period, expected)

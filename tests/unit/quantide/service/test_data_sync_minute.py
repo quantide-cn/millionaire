@@ -168,7 +168,7 @@ def test_incomplete_source_cannot_evict_in_memory_bars(monkeypatch):
     }), raising=False)
     params = SyncParams(datetime.date(2024, 1, 3), datetime.date(2024, 1, 3),
                         minute_assets=["600519.SH"])
-    with pytest.raises(RuntimeError, match="失败"):
+    with pytest.raises(RuntimeError, match=r"^\[minute_coverage_gap\].*600519.SH"):
         DataSyncService()._sync_minute_bars(params)
     assert store.appended == []
     assert _FakeAggregator.cleared == []
@@ -200,7 +200,7 @@ def test_minute_ranges_respect_listing_and_delisting_dates(monkeypatch):
     assert pending_ranges(["600519.SH", "000001.SZ"], {},
                           datetime.date(2024, 1, 2), datetime.date(2024, 1, 4)) == [
         ("600519.SH", datetime.date(2024, 1, 3), datetime.date(2024, 1, 4)),
-        ("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)),
+        ("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 2)),
     ]
 
 
@@ -212,3 +212,71 @@ def test_empty_minutes_need_explicit_suspension_evidence():
     with pytest.raises(RuntimeError, match="覆盖证据"):
         require_minute_coverage(pd.DataFrame(), day, day, "30", calendar)
     require_minute_coverage(pd.DataFrame(), day, day, "30", calendar, inactive_dates={day})
+
+
+@pytest.mark.parametrize("status", ["0", "1", None])
+def test_zero_placeholders_need_explicit_suspension(monkeypatch, status):
+    from unittest.mock import Mock
+
+    day = datetime.date(2024, 1, 3)
+    asset = "600519.SH"
+    store = _FakeStore({})
+    _patch(monkeypatch, store)
+    saved = Mock()
+    monkeypatch.setattr("quantide.service.minute_gaps.record_suspensions", saved)
+    original = _FakeAdapter.fetch_minute_bars
+
+    def placeholders(self, *args, **kwargs):
+        frame, errors = original(self, *args, **kwargs)
+        frame[["volume", "amount"]] = 0.0
+        frame.loc[:6, ["open", "high", "low", "close"]] = 0.0
+        return frame, errors
+
+    monkeypatch.setattr(_FakeAdapter, "fetch_minute_bars", placeholders)
+    evidence = pd.DataFrame({"date": [day], "tradestatus": [status]})
+    monkeypatch.setattr(_FakeAdapter, "fetch_trading_status", lambda *_: evidence, raising=False)
+    params = SyncParams(day, day, minute_assets=[asset])
+    if status == "0":
+        DataSyncService()._sync_minute_bars(params)
+        saved.assert_called_once_with(store, asset, day, day, {day})
+    else:
+        with pytest.raises(RuntimeError, match="minute_coverage_gap"):
+            DataSyncService()._sync_minute_bars(params)
+        saved.assert_not_called()
+        assert not _FakeAggregator.cleared
+    assert not store.appended
+
+
+def test_delisting_date_is_outside_minute_lifetime(monkeypatch):
+    from quantide.service import minute_backfill as mb
+
+    last = datetime.date(2026, 12, 11)
+    asset = "688496.SH"
+    monkeypatch.setattr(mb, "_asset_lifespans", lambda: {asset: {"delist_date": last}})
+    assert mb.pending_ranges([asset], {}, last, datetime.date(2026, 12, 28)) == []
+
+
+def test_bad_asset_does_not_lose_later_bars_or_mask_provider_stop(monkeypatch):
+    from quantide.data.fetchers.budget import DataSourceErrorKind, SourceSyncError, source_error_kind
+
+    day = datetime.date(2024, 1, 3)
+    store = _FakeStore({})
+    _patch(monkeypatch, store)
+    original = _FakeAdapter.fetch_minute_bars
+
+    def fetch(self, asset, *args, **kwargs):
+        if asset == "600000.SH":
+            raise SourceSyncError("quota", kind=DataSourceErrorKind.QUOTA_EXHAUSTED)
+        frame, errors = original(self, asset, *args, **kwargs)
+        if asset == "600519.SH":
+            frame.iloc[0, frame.columns.get_loc("open")] = 0.0
+        return frame, errors
+
+    monkeypatch.setattr(_FakeAdapter, "fetch_minute_bars", fetch)
+    params = SyncParams(day, day, minute_assets=["600519.SH", "000001.SZ", "600000.SH"])
+    with pytest.raises(SourceSyncError, match="quota_exhausted") as caught:
+        DataSyncService()._sync_minute_bars(params)
+    assert source_error_kind(str(caught.value)) == DataSourceErrorKind.QUOTA_EXHAUSTED
+    assert len(store.appended) == 1
+    assert set(store.appended[0]["asset"]) == {"000001.SZ"}
+    assert _FakeAggregator.cleared == [(day, day)]
