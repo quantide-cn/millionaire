@@ -236,6 +236,9 @@ async def get(request: Request) -> FT | RedirectResponse:
     force = _request_in_force_mode(request)
     _set_reconfigure_mode(force)
 
+    if wizard_state._sync_status.get("is_running"):
+        state = init_wizard.get_state(force_refresh=True)
+        return InitWizardPage(step=7, form_data=state.to_dict(), syncing=True)
     if not force:
         try:
             is_init = init_wizard.is_initialized()

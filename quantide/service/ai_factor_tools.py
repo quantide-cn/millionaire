@@ -382,6 +382,7 @@ def _wind_summary(result: dict[str, Any], factor_id: str) -> dict[str, Any]:
         "ok": result.get("status") == "PASS",
         "factor_id": factor_id,
         "status": result.get("status"),
+        "coverage": result.get("metadata", {}).get("coverage", {}),
         "first_difference": report.get("first_difference"),
         "diagnostics": diagnostics,
         "budget_limited": budget_limited,
@@ -649,6 +650,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "factor_id": {"type": "string"},
                     "cutoff": {"type": ["string", "null"]},
+                    "stop_after_pass": {
+                        "type": "boolean",
+                        "description": "用户只要求风洞或要求停止后续研究时设为 true。",
+                    },
                 },
                 "required": ["factor_id"],
             },

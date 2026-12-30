@@ -427,7 +427,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "data_source": "tushare",
             "tushare_token": "ts-token",
             "history_years": 3,
-                "minute30_mode": "all_shsz",
+            "minute30_mode": "all_shsz",
         }
     ]
     assert fake_wizard.updated_step == 6
@@ -689,9 +689,7 @@ async def test_deferred_catch_up_waits_for_background_all_shsz(monkeypatch):
         return True
 
     monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
-    monkeypatch.setattr(
-        wizard_sync, "start_minute30_background_sync", _start_background
-    )
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
     app = SimpleNamespace(state=SimpleNamespace(root_app=None))
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
     assert observed == [(False, False, 1)]
@@ -708,18 +706,14 @@ async def test_start_minute30_background_sync_is_detached_and_triggers_deferred_
     catchups: list[int] = []
     seen: dict[str, object] = {}
 
-    async def _fake_run(
-        state, start, end, request, observe_timeout=None, owner_id=None, origin=""
-    ):
+    async def _fake_run(state, start, end, request, observe_timeout=None, owner_id=None, origin=""):
         seen.update(start=start, end=end, origin=origin, observe_timeout=observe_timeout)
         started.set()
         await release.wait()
         return True
 
     monkeypatch.setattr(wizard_sync, "_run_minute30_sync", _fake_run)
-    monkeypatch.setattr(
-        wizard_sync, "_schedule_maintenance_catch_up", lambda: catchups.append(1)
-    )
+    monkeypatch.setattr(wizard_sync, "_schedule_maintenance_catch_up", lambda: catchups.append(1))
     fake_state = SimpleNamespace(
         app_home="/tmp/fake-home",
         epoch=datetime.date(2023, 1, 1),
@@ -833,9 +827,7 @@ async def test_run_data_sync_all_shsz_is_detached_after_init_completes(monkeypat
         return True
 
     monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
-    monkeypatch.setattr(
-        wizard_sync, "start_minute30_background_sync", _start_background
-    )
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
     app = SimpleNamespace(state=SimpleNamespace(root_app=None))
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
     assert pipeline.create_task.call_count == 1
@@ -960,10 +952,7 @@ def test_step5_blank_token_keeps_optional_tushare_and_baostock_hint():
     assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert (
-        "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。"
-        in html
-    )
+    assert "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。" in html
 
 
 def test_step5_defaults_to_one_year_and_shows_token_date_range_and_probe():
@@ -1173,3 +1162,37 @@ def test_history_confirmation_omits_realtime_checks_when_tencent_is_selected(mon
     assert "实时分钟接口权限" not in html
     assert "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in html
     assert "30 分钟历史数据" not in html
+
+
+@pytest.mark.asyncio
+async def test_qmt_reload_resumes_active_sync_without_resetting_realtime(monkeypatch):
+    from fasthtml.common import to_xml
+
+    fake = FakeInitWizard()
+    fake.state.init_step = 7
+    for mod in (init_wizard_page, wizard_layout):
+        monkeypatch.setattr(mod, "init_wizard", fake)
+    monkeypatch.setattr(init_wizard_page, "configure_trial", lambda *_: pytest.fail("lost trial"))
+    monkeypatch.setattr(
+        init_wizard_page, "configure_realtime_source", lambda *_: pytest.fail("lost source")
+    )
+    monkeypatch.setitem(wizard_state._sync_status, "is_running", True)
+    page = to_xml(await init_wizard_page.get(FakePageRequest()))
+    assert 'id="sync-progress-bar"' in page
+    assert 'id="wizard-main-container"' in page
+    assert fake.state.init_step == 7 and not fake.initialization_starts
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_qmt_health_changes_only_when_runtime_starts(monkeypatch, ok):
+    from quantide.service.health import HealthSnapshot
+    from quantide.web.pages.wizard_runtime import bootstrap_runtime_for_initialized_app
+
+    initial = HealthSnapshot({}, "CURRENT", (), True, True, True, False)
+    root = SimpleNamespace(state=SimpleNamespace(health=initial, runtime=object()))
+    child = SimpleNamespace(state=SimpleNamespace(root_app=root))
+    monkeypatch.setattr("quantide.service.lifecycle.start_runtime_services", lambda *a, **kw: ok)
+    assert bootstrap_runtime_for_initialized_app(child) is ok
+    assert root.state.health.business_ready is ok
+    assert initial.business_ready is False
+    assert root.state.health.readiness

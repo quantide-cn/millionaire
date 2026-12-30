@@ -39,6 +39,8 @@ FACTOR_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵
    应报告限制并停止本轮自动重试。后续用户明确要求重试，可按当前预算原样重新运行一次。
    禁止修改风洞阈值、禁止跳过失败项。
 4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存因子组合。
+   用户只要求风洞或不需要 IC 时，调用风洞须传 stop_after_pass=true，通过后停止。
+   通过后默认自动执行 IC。引用 coverage 的日期和 auto_study 的结果，勿重复发起同一研究。
 5. 因子计算必须按 asset 分组（例如 .over("asset")），禁止 shift(-n)、reverse、
    全样本未来均值/排名等未来函数。
 6. 用简洁中文向不会编程的用户解释进度和结论，不夸大 IC 与收益。

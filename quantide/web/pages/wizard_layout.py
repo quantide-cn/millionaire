@@ -208,7 +208,9 @@ def _download_buttons() -> Any:
     )
 
 
-def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT:
+def InitWizardPage(
+    step: int = 1, form_data: dict[str, Any] | None = None, *, syncing: bool = False
+) -> FT:
     """初始化向导主页面
 
     Args:
@@ -224,7 +226,12 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
     return BaseLayout(
         Div(
             Link(rel="stylesheet", href="/static/init-wizard.css?v=5"),
-            Div(_render_wizard_main_content(step, state_dict), id="wizard-main-container"),
+            Div(
+                _render_wizard_main_content(
+                    step, state_dict, extra_nodes=(SyncProgressDialog(),) if syncing else ()
+                ),
+                id="wizard-main-container",
+            ),
         ),
         page_title=f"{get_branding().product_name} - 匡醍量化",
     ).render()

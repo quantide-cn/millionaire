@@ -470,3 +470,14 @@ def test_native_windows_evidence_is_still_missing() -> None:
     assert NATIVE_GAPS
     with closing(sqlite3.connect(":memory:")) as connection:
         assert connection.execute("select 1").fetchone() == (1,)
+
+
+def test_qmt_first_tray_launch_follows_verified_service_registration():
+    script = ISS.read_text(encoding="utf-8")
+    assert "[Run]" not in script
+    code = script.split("procedure CurStepChanged", 1)[1]
+    assert code.index("RunServiceChecked('install')") < code.index("RunRuntimeHelper('activate")
+    assert code.index("if HealthCode <> 0") < code.index("ExecAsOriginalUser(")
+    assert "MillionaireTray.exe" in code.split("ExecAsOriginalUser(", 1)[1]
+    controller = (ISS.parent / "windows/Program.cs").read_text(encoding="utf8")
+    assert "Environment.UserInteractive" in controller.split("MessageBox.Show")[0]

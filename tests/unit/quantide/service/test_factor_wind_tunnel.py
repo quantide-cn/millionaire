@@ -70,6 +70,13 @@ def test_failed_audit_returns_result_without_crashing(tmp_path: Path, monkeypatc
     assert result.report.status.value == "FAIL"
     assert result.orthogonality.status == "INCONCLUSIVE"
     assert result.orthogonality.max_abs_rank_corr is None
+    from quantide.service.ai_factor_tools import _wind_summary
+
+    assert _wind_summary(result.as_dict(), "ai_bad")["coverage"] == {
+        "start": dates[0].isoformat(),
+        "end": dates[-1].isoformat(),
+        "days": len(dates),
+    }
     plugins.clear_plugin_cache()
 
 
