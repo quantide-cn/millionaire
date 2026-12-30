@@ -18,6 +18,21 @@ Provider 必须实现全部 7 个分数据集方法；缺任一方法会被拒�
 
 `bars:1d` 只返回纯 OHLCVA：`date`、`asset`、`open`、`high`、`low`、`close`、`volume`、`amount`，不含 `adjust`/`up_limit`/`down_limit`/`is_st`；平台层在同步写入 `data/bars/daily` 时按 `(date, asset)` 一次性合表为固定 12 列宽表（OHLCVA + `adjust` + `is_st` + `up_limit` + `down_limit`），缺必需值或非正复权因子时拒绝写入，绝不用 `1.0` 补缺。`bars:30m` 落盘 `data/bars/minute30`（固定 8 列）；`st_status`/`limit_price`/`adj_factor` 落盘 `data/aux/<dataset>`。`security_history` 保留 schema 供内置校验，不属于 7 个准入接口。
 
+## 按证券读取历史分钟线
+
+扩展数据源沿用 `read_bars_30m(request: DatasetRequest)`。例如，以下请求指定一只股票和包含首尾日期的区间。
+
+```python
+request = DatasetRequest(
+    dataset="bars:30m", markets=("SH",), assets=("600000.SH",),
+    start="2026-01-05", end="2026-11-30", interval="30m",
+)
+```
+
+若上游只支持单只证券查询，逐只传入起止日期，按上游跨度或返回行数限制分页。全市场同步时 `assets=()` 表示请求范围内的全部证券。支持单日全市场批量查询的数据集仍可按日获取。
+
+内置下载器使用 `fetch_minute_bars(asset, start_date, end_date, period="30", count=...)`。内置 BaoStock 的 30 分钟历史维护可跨月规划，每个任务覆盖至多 367 个自然日，含滚动一年两端及闰日。每只股票只请求上市后、退市前尚缺的连续交易日。这个跨度是本地调度设置。其他内置源和同时有扩展源负责部分市场的自动维护仍按月安排任务。
+
 ## 单位与缺失语义
 
 - 价格：元，原始未复权价；不做舍入。

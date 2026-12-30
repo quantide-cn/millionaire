@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import polars as pl
 from filelock import FileLock
 
 from quantide.core.atomic_files import write_json
 from quantide.data.coverage import _SessionCalendar, trading_sessions
+from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES
 from quantide.data.stores.minute_suspensions import (
     SUSPENSION_EVIDENCE_SCHEMA_VERSION,
     SUSPENSION_EVIDENCE_SOURCE,
@@ -20,6 +21,7 @@ from quantide.data.stores.minute_suspensions import (
 )
 from quantide.service.minute_backfill import (
     _asset_lifespans,
+    _minute_source_scope,
     asset_interval,
     resolve_minute_assets,
 )
@@ -85,8 +87,12 @@ def _complete_sessions(
     )
     complete = (
         frame.group_by("asset", pl.col("date").cast(pl.Date).alias("day"))
-        .agg(pl.col("date").n_unique().alias("count"), valid.all().alias("valid"))
-        .filter((pl.col("count") == len(times)) & pl.col("valid"))
+        .agg(
+            pl.col("date").n_unique().alias("count"),
+            pl.len().alias("rows"),
+            valid.fill_null(False).all().alias("valid"),
+        )
+        .filter((pl.col("count") == len(times)) & (pl.col("rows") == len(times)) & pl.col("valid"))
         .collect()
     )
     result: dict[str, set[datetime.date]] = {}
@@ -120,7 +126,7 @@ def coverage_starts(
 
 @dataclasses.dataclass(frozen=True)
 class MinuteGapWindow:
-    """One contiguous run of sessions still missing completed minute bars."""
+    """Bound one maintenance task. Recheck each asset against storage at execution."""
 
     start: datetime.date
     end: datetime.date
@@ -145,57 +151,73 @@ def missing_minute_windows(
     whole multi-year history as a single unbounded window.  ``calendar_obj`` lets
     a caller (or test) supply the session calendar explicitly.
     """
-    minute_store = store
-    if minute_store is None:
+    if store is None:
         from quantide.data import get_minute_bars_store
 
-        minute_store = get_minute_bars_store()
-    resolved = resolve_minute_assets(assets, exchanges=exchanges)
-    if not resolved or not _calendar_sessions(start, end, calendar_obj):
+        store = get_minute_bars_store()
+    source = _minute_source_scope(None, None)[0]
+    resolved = resolve_minute_assets(assets, source=source, exchanges=exchanges)
+    sessions = _calendar_sessions(start, end, calendar_obj)
+    if not resolved or not sessions:
         return ()
-    context = _MinuteGapContext(
-        complete=_complete_sessions(minute_store, start, end, int(period)),
-        evidence=suspension_evidence(minute_store),
-        lifespans=_asset_lifespans(),
-        calendar_obj=calendar_obj,
-        start=start,
-        end=end,
-    )
     missing_by_day: dict[datetime.date, list[str]] = {}
-    for asset in resolved:
-        for day in _missing_days_for_asset(context, asset):
+    for asset, days in _asset_gaps(store, resolved, sessions, period):
+        for day in days:
             missing_by_day.setdefault(day, []).append(asset)
-    return _group_minute_windows(missing_by_day)
+    return _group_minute_windows(missing_by_day, _history_span(source, period))
 
 
-@dataclasses.dataclass(frozen=True)
-class _MinuteGapContext:
-    """Inputs shared by the per-asset missing-session scan.
+def _history_span(source: str, period: str | int) -> int | None:
+    """Keep extension reads bounded when a task also runs provider-owned market slices."""
+    from quantide.data.datasets.ownership import provider_owned_markets
 
-    ``complete`` is scanned once for the whole window so the per-asset loop does
-    not re-read every partition file for each of thousands of securities.
-    """
-
-    complete: dict[str, set[datetime.date]]
-    evidence: dict[str, list[str]]
-    lifespans: dict[str, Any]
-    calendar_obj: _SessionCalendar | None
-    start: datetime.date
-    end: datetime.date
+    capability = SOURCE_CAPABILITIES.get(source)
+    if not capability or str(period) != "30" or provider_owned_markets("bars:30m"):
+        return None
+    return capability.minute_history_span_days
 
 
-def _missing_days_for_asset(context: _MinuteGapContext, asset: str) -> list[datetime.date]:
-    """Return sessions this asset has neither a complete bar nor suspension evidence."""
-    covered = context.complete.get(asset, set())
-    suspended = {datetime.date.fromisoformat(day) for day in context.evidence.get(asset, [])}
-    first, last = asset_interval(context.lifespans.get(asset, {}), context.start, context.end)
-    if first > last:
+def _asset_gaps(
+    store: MinuteBarsStore,
+    assets: Iterable[str],
+    sessions: list[datetime.date],
+    period: str | int,
+) -> Iterator[tuple[str, list[datetime.date]]]:
+    """Scan the store once, then subtract complete sessions and confirmed suspensions."""
+    start, end = sessions[0], sessions[-1]
+    complete = _complete_sessions(store, start, end, int(period))
+    evidence, lifespans = suspension_evidence(store), _asset_lifespans()
+    for asset in assets:
+        first, last = asset_interval(lifespans.get(asset, {}), start, end)
+        covered = complete.get(asset, set())
+        covered.update(datetime.date.fromisoformat(d) for d in evidence.get(asset, ()))
+        days = [day for day in sessions if first <= day <= last and day not in covered]
+        if days:
+            yield asset, days
+
+
+def missing_minute_ranges(
+    store: MinuteBarsStore,
+    assets: Iterable[str],
+    start: datetime.date,
+    end: datetime.date,
+    period: str | int,
+) -> list[tuple[str, datetime.date, datetime.date]]:
+    """Plan inclusive reads per asset. Weekends and holidays do not break a run."""
+    sessions = _calendar_sessions(start, end, None)
+    if not sessions:
         return []
-    return [
-        day
-        for day in _calendar_sessions(first, last, context.calendar_obj)
-        if day not in covered and day not in suspended
-    ]
+    ordinal = {day: index for index, day in enumerate(sessions)}
+    pending = []
+    for asset, days in _asset_gaps(store, assets, sessions, period):
+        first = previous = days[0]
+        for day in days[1:]:
+            if ordinal[day] != ordinal[previous] + 1:
+                pending.append((asset, first, previous))
+                first = day
+            previous = day
+        pending.append((asset, first, previous))
+    return pending
 
 
 def _calendar_sessions(
@@ -212,19 +234,20 @@ def _calendar_sessions(
 
 
 def _group_minute_windows(
-    missing_by_day: dict[datetime.date, list[str]],
+    missing_by_day: dict[datetime.date, list[str]], span_days: int | None = None
 ) -> tuple[MinuteGapWindow, ...]:
-    """Collapse missing sessions into month-bounded, newest-first windows."""
+    """Group newest-first, allowing range-capable sources to cross month boundaries."""
     if not missing_by_day:
         return ()
-    by_month: dict[tuple[int, int], set[datetime.date]] = {}
-    for day in missing_by_day:
-        by_month.setdefault((day.year, day.month), set()).add(day)
+    latest = max(missing_by_day)
+    groups: dict[int, list[datetime.date]] = {}
+    for day in sorted(missing_by_day, reverse=True):
+        key = (latest - day).days // span_days if span_days else day.year * 12 + day.month
+        groups.setdefault(key, []).append(day)
     windows: list[MinuteGapWindow] = []
-    for key in sorted(by_month, reverse=True)[:MAX_MINUTE_GAP_WINDOWS]:
-        days = sorted(by_month[key])
+    for days in list(groups.values())[:MAX_MINUTE_GAP_WINDOWS]:
         assets = tuple(sorted({a for day in days for a in missing_by_day[day]}))
-        windows.append(MinuteGapWindow(days[0], days[-1], assets))
+        windows.append(MinuteGapWindow(days[-1], days[0], assets))
     return tuple(windows)
 
 

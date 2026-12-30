@@ -262,6 +262,30 @@ class MinuteBackfill:
         if self.period not in {"5", "15", "30", "60"}:
             raise ValueError("BaoStock 分钟周期仅支持 5/15/30/60")
 
+    def _pending(
+        self, assets: list[str], source: str
+    ) -> list[tuple[str, datetime.date, datetime.date]]:
+        from quantide.service.minute_gaps import coverage_starts, missing_minute_ranges
+
+        if self.end is None:
+            raise RuntimeError("无法确定已收盘的分钟回补日期，请检查交易日历")
+        start = max(self.params.start_date, MINUTE_HISTORY_START)
+        capability = SOURCE_CAPABILITIES.get(source)
+        if (
+            capability
+            and capability.minute_history_span_days
+            and self.period == "30"
+            and getattr(self.params, "origin", "") in {"minute30_maintenance", "minute30_one_off"}
+        ):
+            return missing_minute_ranges(self.store, assets, start, self.end, self.period)
+        return pending_ranges(
+            assets,
+            {},
+            start,
+            self.end,
+            coverage=coverage_starts(self.store, assets, start, self.end, self.period),
+        )
+
     def run(self) -> None:
         """Close the source on all exits and fail the task for any incomplete asset."""
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -275,18 +299,7 @@ class MinuteBackfill:
             source=minute_source,
             exchanges=getattr(self.params, "minute_exchanges", None),
         )
-        if self.end is None:
-            raise RuntimeError("无法确定已收盘的分钟回补日期，请检查交易日历")
-        from quantide.service.minute_gaps import coverage_starts
-
-        start = max(self.params.start_date, MINUTE_HISTORY_START)
-        pending = pending_ranges(
-            assets,
-            {},
-            start,
-            self.end,
-            coverage=coverage_starts(self.store, assets, start, self.end, self.period),
-        )
+        pending = self._pending(assets, minute_source)
         if not pending:
             return
         self._gaps.clear()
@@ -308,10 +321,10 @@ class MinuteBackfill:
         if failures and failures == len(self._gaps):
             sample = "、".join(self._gaps[:5])
             raise MinuteCoverageGap(
-                f"[{MINUTE_GAP_CODE}] 分钟回补有 {failures} 只标的失败（{sample}），保留缺口待重试"
+                f"[{MINUTE_GAP_CODE}] 分钟回补有 {failures} 个区间失败（{sample}），保留缺口待重试"
             )
         if failures:
-            raise RuntimeError(f"分钟回补有 {failures} 只标的失败，未覆盖的内存数据予以保留")
+            raise RuntimeError(f"分钟回补有 {failures} 个区间失败，未覆盖的内存数据予以保留")
 
     def _persist_asset_result(
         self,
@@ -369,6 +382,6 @@ class MinuteBackfill:
                     "task_id": "",
                     "stage": "minute_bars",
                     "progress": min(int(index * 100 / total), 99),
-                    "message": f"分钟回补 {index}/{total}",
+                    "message": f"分钟回补 {index}/{total} 个证券区间",
                 }
             )

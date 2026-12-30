@@ -10,6 +10,8 @@ class SourceCapability:
     exchanges: tuple[str, ...]
     datasets: tuple[str, ...]
     requires_opt_in: bool = False
+    # Inclusive calendar days per asset in a maintenance task. None keeps monthly tasks.
+    minute_history_span_days: int | None = None
 
     def supports(self, asset: str) -> bool:
         return asset.strip().upper().rsplit(".", 1)[-1] in self.exchanges
@@ -41,6 +43,7 @@ SOURCE_CAPABILITIES = {
             "st_info",
             "minute_5_15_30_60",
         ),
+        minute_history_span_days=367,  # Both endpoints of a rolling year, including leap day.
     ),
     "tencent_demo": SourceCapability(("SH", "SZ", "BJ"), ("snapshot",), True),
 }
