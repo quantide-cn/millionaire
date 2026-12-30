@@ -189,3 +189,47 @@ def test_persisted_daily_comparison_uses_preview_tables_without_demo_links(tmp_p
             actual = html.fromstring(stored).xpath(path)[0]
             sample = html.fromstring(preview).xpath(path)[0]
             assert html.tostring(actual, with_tail=False) == html.tostring(sample, with_tail=False)
+
+
+def test_shadow_poll_uses_rendered_account_url_and_refreshes_nav(tmp_path, monkeypatch):
+    """Follow the exact HTMX link through the authenticated production router twice."""
+    import re
+
+    from quantide.service.strategy_tracking import TrackingStore
+    from quantide.web.pages import tracking
+
+    store = TrackingStore(tmp_path / "poll.db")
+    account = "paper-test"
+    runtime = "paper:paper-test:strategy-123"
+    store.ensure_run(runtime, account, fill_timing="next_open")
+
+    def mark(mv, ts):
+        store.save_shadow_state(
+            runtime,
+            account,
+            cash=8000,
+            nav=8000 + mv,
+            market_value=mv,
+            last_quote_at=ts,
+            positions=[{"asset": "600000.SH", "shares": 100, "mv": mv}],
+        )
+
+    with system_settings_e2e_session() as session:
+        monkeypatch.setattr(tracking, "tracking_store", store)
+        page = session.client.get(f"/tracking/{account}")
+        assert page.status_code == 200
+        assert "600000.SH" not in page.text
+        for mv, ts in [(1000, "09:30:01"), (1010, "09:31:00")]:
+            link = re.search(r'hx-get="([^"]+/shadow-current)"', page.text)
+            assert link
+            path = link[1]
+            mark(mv, ts)
+            page = session.client.get(path, headers={"HX-Request": "true"})
+            assert page.status_code == 200
+            assert path == f"/tracking/{account}/shadow-current"
+            assert "<head>" not in page.text and 'hx-trigger="every 5s"' in page.text
+            assert ts in page.text and f"{8000 + mv:,.2f}" in page.text
+            assert "600000.SH" in page.text and f"{mv:,.2f}" in page.text
+        assert "9,010.00" in session.client.get(f"/tracking/{account}").text
+        other = session.client.get("/tracking/unknown-account/shadow-current")
+        assert "600000.SH" not in other.text

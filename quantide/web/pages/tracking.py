@@ -22,9 +22,10 @@ from fasthtml.common import (
     Th,
     Thead,
     Tr,
+    to_xml,
 )
 from starlette.requests import Request
-from starlette.responses import RedirectResponse
+from starlette.responses import HTMLResponse, RedirectResponse
 
 from quantide.service.strategy_tracking import tracking_store
 from quantide.web.application import fast_app
@@ -95,12 +96,7 @@ def _bar_facts(bar: Mapping[str, Any] | None) -> Any:
     )
 
 
-def _current_shadow_section(runtime_id: str) -> Any:
-    """Show the live shadow account mark alongside closed daily rows."""
-    state = tracking_store.get_shadow_state(runtime_id)
-    if not state:
-        return Span()
-    positions = list(state.get("positions") or [])
+def _shadow_position_rows(positions: list[dict[str, Any]]) -> list[Any]:
     rows = [
         Tr(
             Td(str(item.get("asset") or "-")),
@@ -110,8 +106,24 @@ def _current_shadow_section(runtime_id: str) -> Any:
         for item in positions
         if float(item.get("shares") or 0) > 0
     ]
-    if not rows:
-        rows = [Tr(Td("暂无持仓", colspan=3, cls="text-center text-gray-500"))]
+    return rows or [Tr(Td("暂无持仓", colspan=3, cls="text-center text-gray-500"))]
+
+
+def _current_shadow_section(portfolio_id: str, run: dict[str, Any] | None) -> Any:
+    """Show the live shadow account mark alongside closed daily rows."""
+    if not run:
+        return Span()
+    runtime_id = str(run["runtime_id"])
+    state = tracking_store.get_shadow_state(runtime_id)
+    poll = dict(
+        id=f"current-shadow-{runtime_id.replace(':', '-')}",
+        hx_get=f"/tracking/{portfolio_id}/shadow-current",
+        hx_trigger="every 5s",
+        hx_swap="outerHTML",
+    )
+    if not state:
+        return Div(**poll) if run.get("dry_run_enabled") else Span()
+    rows = _shadow_position_rows(state.get("positions") or [])
     quote_at = str(state.get("last_quote_at") or "")
     mark = f"行情时间 {quote_at}" if quote_at else "尚未收到实时估值"
     if not quote_at and tracking_store.latest_daily(runtime_id, "dry_run"):
@@ -129,11 +141,8 @@ def _current_shadow_section(runtime_id: str) -> Any:
             Tbody(*rows),
             cls="mt-2 w-full text-sm",
         ),
-        id=f"current-shadow-{runtime_id.replace(':', '-')}",
-        hx_get=f"/tracking/{runtime_id}/shadow-current",
-        hx_trigger="every 5s",
-        hx_swap="outerHTML",
         cls="border-t pt-3",
+        **poll,
     )
 
 
@@ -393,7 +402,7 @@ def _tracking_page_body(
         ),
     ]
     if not demo:
-        nav_body.append(_current_shadow_section(str((run or {}).get("runtime_id") or "")))
+        nav_body.append(_current_shadow_section(portfolio_id, run))
         nav_body.append(_intraday_section(portfolio_id, run))
 
     selected = (
@@ -531,15 +540,18 @@ async def toggle_tracking(req: Request) -> Any:
     return RedirectResponse(f"/tracking/{portfolio_id}", status_code=303)
 
 
-@rt("/{portfolio_id}/shadow-current")
-async def current_shadow(portfolio_id: str) -> Any:
+def current_shadow(req: Request) -> HTMLResponse:
     """Return the live shadow account fragment for polling clients."""
+    portfolio_id = str(req.path_params["portfolio_id"])
     runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
-    runtime_id = str(runs[0].get("runtime_id") or "") if runs else ""
-    return _current_shadow_section(runtime_id)
+    section = _current_shadow_section(portfolio_id, runs[0] if runs else None)
+    return HTMLResponse(to_xml(section))
 
 
-__all__ = ["tracking_app", "tracking_page", "toggle_tracking", "rt"]
+# Keep the unwrapped Request handler for the main Starlette router.
+rt("/{portfolio_id}/shadow-current")(current_shadow)
+
+__all__ = ["current_shadow", "tracking_app", "tracking_page", "toggle_tracking", "rt"]
 
 
 @dataclass

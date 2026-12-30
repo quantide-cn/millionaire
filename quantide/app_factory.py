@@ -306,6 +306,7 @@ _WEB_SURFACES: tuple[tuple[str, str, str], ...] = (
     ("system_stocks_app", "quantide.web.pages.system.stocks", "system_stocks_app"),
     ("toggle_tracking", "quantide.web.pages.tracking", "toggle_tracking"),
     ("tracking_page", "quantide.web.pages.tracking", "tracking_page"),
+    ("current_shadow", "quantide.web.pages.tracking", "current_shadow"),
     ("trade_lightning_clear", "quantide.web.pages.trade_lightning", "trade_lightning_clear"),
     (
         "trade_lightning_clear_modal",
@@ -679,6 +680,9 @@ def _create_app_impl(
             Route("/trade/live-quote", _SURFACES.trade_live_quote, methods=["GET"]),
             Route("/trade/order", _SURFACES.place_order_trade, methods=["POST"]),
             Route("/tracking/{portfolio_id}", _SURFACES.tracking_page, methods=["GET"]),
+            Route(
+                "/tracking/{portfolio_id}/shadow-current", _SURFACES.current_shadow, methods=["GET"]
+            ),
             Route("/tracking/{portfolio_id}/toggle", _SURFACES.toggle_tracking, methods=["POST"]),
             Route("/trade/cancel/{qtoid}", _SURFACES.cancel_order_trade, methods=["POST"]),
             Route(
