@@ -4,24 +4,30 @@ import os
 import sys
 from pathlib import Path
 
-from quantide.config.output_paths import external_runtime_path, temporary_runtime_dir
+from quantide.config.output_paths import external_runtime_path
+from quantide.config.output_paths import temporary_runtime_dir as _temporary_runtime_dir
 
-DEFAULT_DATA_HOME = str(temporary_runtime_dir() / "market")
+DEFAULT_DATA_HOME = str(Path.home() / ".millionaire")
 _APP_CONFIG_NAME = "millionaire"
 _LEGACY_APP_CONFIG_NAME = "quantide"
 _APP_CONFIG_DIR_OVERRIDE: Path | None = None
 
 
+def temporary_runtime_dir() -> Path:
+    """Keep the historical paths-module hook for callers and tests."""
+    return _temporary_runtime_dir()
+
+
 def normalize_data_home(home: str | Path | None = None) -> str:
     """Normalize the configured market-data home path.
 
-    Blank values use the environment, then a per-user temporary directory.
+    Blank values use the environment, then the user's durable market directory.
     Explicit paths expand `~` and may never point into the source checkout.
     """
     text = (
         str(home or "").strip()
         or os.environ.get("QUANTIDE_DATA_HOME", "").strip()
-        or str(temporary_runtime_dir() / "market")
+        or str(Path.home() / ".millionaire")
     )
     return str(external_runtime_path(text))
 

@@ -8,6 +8,7 @@ page module also keeps that module inside the file-size budget.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fasthtml.common import (
@@ -29,6 +30,8 @@ from fasthtml.common import (
 )
 from fasthtml.common import Button as ActionButton
 
+from quantide.web.pages.factors_ui import high_minus_low
+
 
 def number(value: Any, digits: int = 3) -> str:
     try:
@@ -46,15 +49,20 @@ def percent(value: Any, digits: int = 2) -> str:
 
 def status_badge(item: dict[str, Any]) -> Span:
     status = str(item.get("status_text") or item.get("status") or "")
-    tone = {
-        "PASS": "bg-green-50 text-green-700",
-        "passed": "bg-green-50 text-green-700",
-        "FAIL": "bg-red-50 text-red-700",
-        "failed": "bg-red-50 text-red-700",
-        "done": "bg-blue-50 text-blue-700",
-        "running": "bg-amber-50 text-amber-700",
-    }.get(status, "bg-gray-100 text-gray-600")
-    return Span(status or "—", cls=f"rounded-full px-2 py-0.5 text-xs {tone}")
+    smoke = item.get("smoke_check")
+    if isinstance(smoke, dict) and smoke.get("passed") is False:
+        status = "预检未通过"
+    label = {
+        "done": "已完成",
+        "failed": "未通过",
+        "FAIL": "未通过",
+        "PASS": "通过",
+        "passed": "通过",
+        "INCONCLUSIVE": "证据不足",
+        "running": "进行中",
+        "waiting": "待配置凭证",
+    }.get(status, status)
+    return Span(label or "—", cls="rounded-full px-2 py-0.5 text-xs bg-gray-100 text-gray-600")
 
 
 def difference_note(item: dict[str, Any]) -> Any:
@@ -69,13 +77,54 @@ def difference_note(item: dict[str, Any]) -> Any:
     )
 
 
+def _summary_fields(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(name): dict(bucket) for name, bucket in raw.items() if isinstance(bucket, dict)}
+
+
+def minor_difference_note(item: dict[str, Any]) -> Any:
+    """Summarize minor-only provider diffs: count, ratio, max error, samples."""
+    if item.get("minor_only") is not True:
+        return None
+    summary = item.get("difference_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    diff_count = int(summary.get("diff_count") or 0)
+    ratio = float(summary.get("diff_ratio") or 0.0)
+    fields = _summary_fields(summary.get("fields"))
+    max_rel = max(
+        (
+            float(bucket["max_rel_diff"])
+            for bucket in fields.values()
+            if bucket.get("max_rel_diff") is not None
+        ),
+        default=0.0,
+    )
+    samples = [s for s in summary.get("samples") or [] if isinstance(s, dict)][:3]
+    sample_text = "；".join(
+        f"{s.get('date') or '—'} {s.get('asset') or '—'} {s.get('field')} "
+        f"期望 {s.get('expected')} / 实际 {s.get('got')}"
+        for s in samples
+    )
+    return Div(
+        P(
+            f"轻微跨源取整差异：{diff_count} 行（占比 {ratio * 100:.2f}%），"
+            f"最大相对误差 {max_rel * 100:.4f}%；非单位或公式错误。",
+            cls="mt-1 text-xs text-amber-800",
+            data_minor_difference="1",
+        ),
+        P(f"代表样例：{sample_text}", cls="mt-1 text-xs text-gray-600") if sample_text else None,
+    )
+
+
 def code_block(item: dict[str, Any], index: int = 0) -> Any:
     code = str(item.get("code") or "")
     if not code:
         return None
     factor_id = str(item.get("factor_id") or "unknown")
     return Details(
-        Summary("查看生成代码（默认折叠）", cls="cursor-pointer text-xs font-medium text-gray-600"),
+        Summary("查看生成代码", cls="cursor-pointer text-xs font-medium text-gray-600"),
         Pre(
             code,
             cls="mt-2 max-h-80 overflow-auto rounded-lg bg-gray-950 p-3 text-xs text-gray-100",
@@ -109,12 +158,12 @@ def ic_table(item: dict[str, Any]) -> Any:
                 Td(str(row.get("holding_days") or "—")),
                 Td(number(rank.get("mean"), 4)),
                 Td(number(rank.get("icir"), 3)),
-                Td(percent(deciles.get("d1_minus_d10"))),
+                Td(percent(high_minus_low(deciles))),
                 Td(str(row.get("as_of_date") or "—")),
             )
         )
     return Table(
-        Thead(Tr(Th("持有期"), Th("RankIC"), Th("ICIR"), Th("D1-D10"), Th("截至"))),
+        Thead(Tr(Th("持有期"), Th("RankIC"), Th("ICIR"), Th("高低组收益差"), Th("截至"))),
         Tbody(*body),
         cls="mt-2 w-full text-left text-xs",
     )
@@ -124,6 +173,8 @@ def orthogonality(item: dict[str, Any]) -> Any:
     ortho = item.get("orthogonality") or {}
     if not ortho:
         return None
+    if item.get("stage") == "wind_tunnel" and item.get("status_text") != "PASS":
+        return P("风洞尚未通过，暂未计算相关性。", cls="mt-1 text-xs text-gray-600")
     peer = ortho.get("nearest_peer_id") or "—"
     corr = number(ortho.get("max_abs_rank_corr"), 3)
     warning = " · 高共线性" if ortho.get("high_collinearity") else ""
@@ -410,16 +461,91 @@ def study_universe(item: dict[str, Any], index: int = 0) -> Any:
     )
 
 
-def smoke_check_note(item: dict[str, Any]) -> Any:
+#: Settings page anchor where the plugin memory ceiling is persisted.
+FACTOR_BUDGET_HREF = "/system/factor-budget/#factor-plugin-memory"
+
+
+def _budget_link() -> Any:
+    """Return the one link that points at the persisted memory ceiling."""
+    return A(
+        "调整因子插件内存上限 →",
+        href=FACTOR_BUDGET_HREF,
+        cls="ml-1 underline hover:text-gray-900",
+    )
+
+
+def _memory_budget_limited(item: dict[str, Any]) -> bool:
+    """Return whether this card stopped on the child memory ceiling, not the formula."""
+    resource = str(item.get("resource") or "")
+    if resource.startswith("memory") and str(item.get("code") or "") == "resource_budget":
+        return True
+    for diagnostic in item.get("diagnostics") or []:
+        details = diagnostic.get("details") if isinstance(diagnostic, dict) else None
+        if not isinstance(details, dict) or details.get("category") != "resource_budget":
+            continue
+        if str(details.get("resource") or "").startswith("memory"):
+            return True
+    return False
+
+
+def budget_note(item: dict[str, Any]) -> Any:
+    """Link a memory-budget shortfall to the setting that causes it.
+
+    A budget shortfall says nothing about the formula, so the note must not read
+    like a defect finding.  It points at the persisted ceiling instead of asking
+    the author to change correct code.
+    """
+    if not _memory_budget_limited(item):
+        return None
+    return P(
+        "本次未完成是插件内存预算不足，不是公式错误。",
+        _budget_link(),
+        cls="mt-1 text-xs text-amber-800",
+    )
+
+
+def _diagnostic_details(message: str, index: int) -> Any:
+    lines = re.split(r"[ \t]*;;[ \t]*|\r?\n", message)
+    return Details(
+        Summary("查看技术详情", cls="cursor-pointer text-xs text-gray-600"),
+        Pre(
+            "\n".join(lines),
+            cls="mt-2 max-h-60 overflow-auto rounded bg-gray-50 p-3 text-xs",
+            style="white-space:pre-wrap;overflow-wrap:anywhere",
+        ),
+        id=f"smoke-details-{index}",
+        cls="mt-2 min-w-0",
+    )
+
+
+def _smoke_summary(stage: str, message: str) -> str:
+    if stage == "memory":
+        return "插件内存预算不足，未完成预检。请调整内存上限后重试。"
+    if "DatasetRequest_fields=" in message or "SCHEMAS[" in message:
+        return "插件加载时抛出了接口诊断信息，未完成预检。请移除调试代码后重试。"
+    if stage == "ImportError":
+        return "插件未能正常加载，请检查导入和初始化代码。"
+    return "请检查插件声明与代码。"
+
+
+def smoke_check_note(item: dict[str, Any], index: int = 0) -> Any:
     """Surface a failed write-time smoke check next to the generated code."""
     smoke = item.get("smoke_check")
     if not isinstance(smoke, dict) or smoke.get("passed") is not False:
         return None
     stage = str(smoke.get("stage") or "")
     message = str(smoke.get("message") or "")
-    return P(
-        f"烟雾预检未通过（{stage}）：{message}",
-        cls="mt-1 text-xs text-gray-600",
+    text = _smoke_summary(stage, message)
+    long = len(message) > 150 or "\n" in message or ";;" in message
+    return Div(
+        P(f"烟雾预检未通过 · {stage}" if stage else "烟雾预检未通过", cls="text-sm font-medium"),
+        P(
+            text if long or stage == "memory" or not message else message,
+            _budget_link() if stage == "memory" else None,
+            cls="text-sm text-gray-600 break-words",
+        ),
+        _diagnostic_details(message, index) if long or stage == "memory" and message else None,
+        cls="mt-2 space-y-1 min-w-0",
     )
 
 
@@ -457,6 +583,54 @@ _DETAIL_LABELS = (
 )
 
 
+def request_content(text: str) -> Any:
+    """Keep a sent report readable in both the user bubble and the task card."""
+    summary, _, details = text.partition("\n")
+    if not details or len(text) < 160 or len(summary) > 120:
+        return text
+    return Details(
+        Summary(summary, cls="cursor-pointer"),
+        Div(details, cls="mt-2 whitespace-pre-wrap break-words text-xs"),
+    )
+
+
+def error_note(item: dict[str, Any]) -> Any:
+    """Show a tunnel error summary when no structured diagnostics were produced."""
+    if item.get("diagnostics") or not item.get("message"):
+        return None
+    return P(str(item["message"]), cls="mt-1 text-xs text-red-700")
+
+
+_SECRETS_SETTINGS_URL = "/system/datasource/#provider-secrets"
+
+
+def _missing_env_url(item: dict[str, Any]) -> str:
+    url = str(item.get("settings_url") or "").strip()
+    if url:
+        return url
+    return _SECRETS_SETTINGS_URL if item.get("code") == "missing_env" else ""
+
+
+def missing_env_note(item: dict[str, Any]) -> Any:
+    """Direct the trader to the prefilled credential settings page."""
+    settings_url = _missing_env_url(item)
+    if not settings_url:
+        return None
+    names = [str(name) for name in item.get("missing_env") or [] if str(name).strip()]
+    listed = "、".join(names) or "所需凭证"
+    message = f"缺少数据源凭证：{listed}。请前往设置页填写，保存后回到本会话回复“已保存”。"
+    return Div(
+        P(message, cls="mt-2 text-xs text-amber-800"),
+        A(
+            "前往配置凭证 →",
+            href=settings_url,
+            cls="q-btn q-btn--sm q-btn--ghost mt-2",
+            data_missing_env_link="1",
+        ),
+        cls="mt-2",
+    )
+
+
 def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
@@ -468,39 +642,53 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         )
     ]
     if stage == "understand":
-        children.append(P(str(item.get("request") or ""), cls="mt-1 text-sm text-gray-600"))
+        request = request_content(str(item.get("request") or ""))
+        children.append(Div(request, cls="mt-1 text-sm text-gray-600"))
+    if stage == "reference":
+        children.append(P(item.get("message", ""), cls="mt-1 text-xs text-gray-600"))
     if stage == "generate":
-        children.append(smoke_check_note(item))
+        children.append(smoke_check_note(item, index))
         children.append(code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
+        children.append(minor_difference_note(item))
         children.append(difference_note(item))
+        children.append(error_note(item))
         children.append(orthogonality(item))
         children.append(coverage_note(item))
-        for diagnostic in item.get("diagnostics") or []:
-            children.append(
-                P(
-                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
-                    cls="mt-1 text-xs text-gray-600",
-                )
-            )
-    if stage in {"register", "sync", "backtest"}:
+    if stage == "wind_tunnel":
+        children.append(missing_env_note(item))
+    if stage in {"register", "sync", "backtest", "mapping"}:
         children.append(detail_rows(item))
-        for diagnostic in item.get("diagnostics") or []:
-            children.append(
-                P(
-                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
-                    cls="mt-1 text-xs text-gray-600",
-                )
-            )
+    children.extend(_diagnostic_notes(item, stage))
+    children.extend(_study_and_budget(item, stage, index))
+    if stage == "preset":
+        children.append(preset_section(item))
+    children.append(card_actions(item, session_id, factor_id))
+    return Div(*children, cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm")
+
+
+def _diagnostic_notes(item: dict[str, Any], stage: str) -> list[Any]:
+    if stage not in {"wind_tunnel", "repair", "register", "sync", "backtest"}:
+        return []
+    return [
+        P(
+            f"{diagnostic.get('code')}: {diagnostic.get('message')}",
+            cls="mt-1 text-xs text-gray-600",
+        )
+        for diagnostic in item.get("diagnostics") or []
+    ]
+
+
+def _study_and_budget(item: dict[str, Any], stage: str, index: int) -> list[Any]:
+    children: list[Any] = []
     if stage == "study":
         children.append(study_universe(item, index))
         children.append(ic_missing(item))
         children.append(ic_table(item))
         children.append(orthogonality(item))
-    if stage == "preset":
-        children.append(preset_section(item))
-    children.append(card_actions(item, session_id, factor_id))
-    return Div(*children, cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm")
+    if stage in {"wind_tunnel", "repair", "study"}:
+        children.append(budget_note(item))
+    return children
 
 
 def coverage_note(item: dict[str, Any]) -> Any:

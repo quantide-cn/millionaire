@@ -349,7 +349,9 @@ def _validated_sidecar_path(reported: Any, expected: str) -> str:
     return expected
 
 
-def _read_result(path: str, *, expected_sidecar: str | None = None) -> tuple[bool, Any]:
+def _read_result(
+    path: str, *, expected_sidecar: str | None = None, frame_limit: int = 0
+) -> tuple[bool, Any]:
     """Read a worker result from JSON (and its sidecar), never unpickling."""
     raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker result")
     envelope = json.loads(raw.decode("utf-8"))
@@ -363,18 +365,47 @@ def _read_result(path: str, *, expected_sidecar: str | None = None) -> tuple[boo
     sidecar_target = expected_sidecar if expected_sidecar is not None else f"{path}.data"
     if kind == "frame":
         sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
-        return True, _read_frame_sidecar(sidecar)
+        # Only the parent can grant a larger allowance for a known input panel.
+        limit = max(_MAX_RESULT_BYTES, min(frame_limit, 512 * 1024 * 1024))
+        return True, _read_frame_sidecar(sidecar, limit)
     if kind == "bytes":
         sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
         return True, _read_bounded_regular_file(sidecar, _MAX_RESULT_BYTES, "worker bytes sidecar")
     raise ResultNotReadable(f"unknown worker result kind: {kind!r}")
 
 
-def _read_frame_sidecar(path: str) -> Any:
+def _read_frame_sidecar(path: str, limit: int) -> Any:
     import polars as pl
 
-    raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker frame sidecar")
+    raw = _read_bounded_regular_file(path, limit, "worker frame sidecar")
     return pl.read_ipc(io.BytesIO(raw), memory_map=False)
+
+
+#: A crashed worker's stderr is diagnostic evidence; keep only its tail so a
+#: noisy log cannot flood the parent's error string or memory.
+_STDERR_TAIL_BYTES = 4096
+_STDERR_SUMMARY_LIMIT = 400
+_STDERR_SUMMARY_LINES = 4
+
+
+def _redirect_stderr(path: str) -> None:
+    """Send the child's stderr to ``path`` so native crashes keep their diagnostics."""
+    if not path:
+        return
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        handle = os.open(path, flags, 0o600)
+    except OSError:
+        return
+    try:
+        os.dup2(handle, 2)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(handle)
+        except OSError:
+            pass
 
 
 def _child(
@@ -383,7 +414,9 @@ def _child(
     kwargs: dict[str, Any],
     result_path: str,
     memory_bytes: int | None,
+    stderr_path: str = "",
 ) -> None:
+    _redirect_stderr(stderr_path)
     if os.name != "nt":
         if not os.environ.get("QUANTIDE_OWNED_WORKER"):
             try:
@@ -522,12 +555,16 @@ def _memory_outcome(
     return None, 0
 
 
-def _ready_result(process: BaseProcess, result_path: str) -> ProcessOutcome | None:
+def _ready_result(
+    process: BaseProcess, result_path: str, frame_limit: int
+) -> ProcessOutcome | None:
     if not os.path.exists(result_path):
         return None
     try:
-        ok, payload = _read_result(result_path, expected_sidecar=f"{result_path}.data")
-    except (EOFError, OSError, ValueError, ResultTooLarge, ResultNotReadable):
+        ok, payload = _read_result(result_path, frame_limit=frame_limit)
+    except ResultTooLarge as exc:
+        return ProcessOutcome(FAILED, error=str(exc))
+    except (EOFError, OSError, ValueError, ResultNotReadable):
         if process.is_alive():
             return None
         return ProcessOutcome(FAILED, error="worker result was not readable")
@@ -538,12 +575,63 @@ def _ready_result(process: BaseProcess, result_path: str) -> ProcessOutcome | No
     return ProcessOutcome(FAILED, error=str(payload))
 
 
+def _exit_status_text(exitcode: int) -> str:
+    """Describe how a worker ended without turning a negative code into a signal number."""
+    if exitcode < 0:
+        number = -exitcode
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            name = ""
+        return f"signal {name} (-{number})" if name else f"signal {-number}"
+    return f"exit code {exitcode}"
+
+
+def _stderr_summary(path: str) -> str:
+    """Return a bounded tail of the worker's stderr, keeping the last meaningful lines."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - _STDERR_TAIL_BYTES))
+            raw = handle.read(_STDERR_TAIL_BYTES)
+    except OSError:
+        return ""
+    text = raw[-_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    summary = " | ".join(lines[-_STDERR_SUMMARY_LINES:])
+    if len(summary) > _STDERR_SUMMARY_LIMIT:
+        summary = summary[-_STDERR_SUMMARY_LIMIT:]
+    return summary
+
+
+def _worker_crash_error(process: BaseProcess, stderr_path: str) -> str:
+    """Keep the stable prefix tests/plugins rely on, then append the real cause."""
+    error = "worker exited without a result"
+    # ``is_alive()`` already polls the child, so exitcode is normally set; the
+    # short join covers a platform or fake process that has not reported it yet.
+    if process.exitcode is None:
+        process.join(timeout=0.5)
+    if process.exitcode is not None:
+        error = f"{error} ({_exit_status_text(process.exitcode)})"
+    summary = _stderr_summary(stderr_path)
+    if summary:
+        error = f"{error}; stderr: {summary}"
+    return error
+
+
 def _await_result(
     process: BaseProcess,
     result_path: str,
     deadline: float | None,
     cancel: threading.Event | None,
     memory_bytes: int | None,
+    frame_limit: int,
+    stderr_path: str = "",
 ) -> ProcessOutcome:
     rss_failures = 0
     while True:
@@ -553,11 +641,11 @@ def _await_result(
         memory_outcome, rss_failures = _memory_outcome(process.pid, memory_bytes, rss_failures)
         if memory_outcome is not None:
             return memory_outcome
-        ready = _ready_result(process, result_path)
+        ready = _ready_result(process, result_path, frame_limit)
         if ready is not None:
             return ready
         if not process.is_alive():
-            return ProcessOutcome(FAILED, error="worker exited without a result")
+            return ProcessOutcome(FAILED, error=_worker_crash_error(process, stderr_path))
         time.sleep(0.05)
 
 
@@ -567,23 +655,27 @@ def run_isolated(
     timeout: float | None = None,
     memory_bytes: int | None = None,
     cancel: threading.Event | None = None,
+    frame_limit: int = 0,
     kwargs: dict[str, Any] | None = None,
 ) -> ProcessOutcome:
     """Run one picklable target in a child process and terminate it on budget expiry."""
     context = multiprocessing.get_context("spawn")
     work_dir = tempfile.mkdtemp(prefix="quantide-worker-")
     result_path = os.path.join(work_dir, "result")
+    stderr_path = os.path.join(work_dir, "stderr.log")
     owned_group_hint = not os.environ.get("QUANTIDE_OWNED_WORKER")
     process = context.Process(
         target=_child,
-        args=(target, args, kwargs or {}, result_path, memory_bytes),
+        args=(target, args, kwargs or {}, result_path, memory_bytes, stderr_path),
         daemon=False,
     )
     process.start()
     job = _windows_job(process.pid) if process.pid is not None else None
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        return _await_result(process, result_path, deadline, cancel, memory_bytes)
+        return _await_result(
+            process, result_path, deadline, cancel, memory_bytes, frame_limit, stderr_path
+        )
     finally:
         _terminate(process, owned_group_hint)
         _close_windows_job(job)

@@ -1,6 +1,7 @@
 """Wizard state."""
 
 from collections.abc import Mapping
+from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
@@ -9,19 +10,34 @@ from fasthtml.common import (
 from loguru import logger
 from monsterui.all import *
 
+from quantide.config.branding import get_branding
 from quantide.config.paths import (
     DEFAULT_DATA_HOME,
     normalize_factor_dir,
     normalize_strategy_dir,
 )
+from quantide.config.settings import DEFAULT_EPOCH
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.web.application import fast_app
 from quantide.web.theme import AppTheme
 
-init_wizard_app, rt = fast_app(hdrs=AppTheme.headers())
+init_wizard_app, rt = fast_app(
+    hdrs=AppTheme.headers(),
+    title=f"{get_branding().product_name} - 匡醍量化",
+)
 
 
-_sync_status = {
+DEFAULT_MINUTE30_STATUS: dict[str, Any] = {
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
+}
+
+
+_sync_status: dict[str, Any] = {
     "is_running": False,
     "current_task": "",
     "progress": 0,
@@ -29,12 +45,7 @@ _sync_status = {
     "message": "",
     "completed": False,
     "error": None,
-    "minute30_mode": "",
-    "minute30_running": False,
-    "minute30_done": False,
-    "minute30_progress": 0,
-    "minute30_message": "",
-    "minute30_error": None,
+    **DEFAULT_MINUTE30_STATUS,
 }
 
 
@@ -178,11 +189,11 @@ GATEWAY_DEFAULTS = {
 
 
 DATA_INIT_DEFAULTS = {
-    DATA_INIT_FORM_FIELDS["epoch"]: "2005-01-01",
+    DATA_INIT_FORM_FIELDS["epoch"]: DEFAULT_EPOCH.isoformat(),
     DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
-    DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: "all_shsz",
 }
 
 
@@ -221,4 +232,4 @@ MINUTE30_MODES = frozenset({"example_pool", "all_shsz", "none"})
 def _normalize_minute30_mode(values: Mapping[str, object]) -> str:
     """Normalize the wizard's 30-minute choice to one of the three modes."""
     value = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "").strip()
-    return value if value in MINUTE30_MODES else "example_pool"
+    return value if value in MINUTE30_MODES else "all_shsz"

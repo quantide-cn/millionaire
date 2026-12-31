@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 
 import polars as pl
@@ -246,15 +248,7 @@ def _interior_cutoffs(frame: pl.DataFrame, date_col: str, count: int = 3) -> tup
 
 def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
     """Return a pipeline that warms the plugin module with the full baseline first."""
-    import tempfile
-
-    from quantide.factors.plugin_worker import (
-        compute_streamed,
-        payload_directory,
-        spool_payloads,
-    )
-    from quantide.factors.plugins import _plugin_budget, _plugin_outcome_value
-    from quantide.service.process_runner import run_isolated
+    from quantide.factors.plugins import _plugin_budget, _plugin_outcome_value, _streamed_outcome
 
     def pipeline(data: pl.DataFrame) -> pl.DataFrame:
         if not plugin.source_path:
@@ -269,18 +263,9 @@ def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
             )
             for item in (checked, data)
         ]
-        with tempfile.TemporaryDirectory(
-            prefix="plugin-warm-", dir=payload_directory()
-        ) as directory:
-            paths = spool_payloads(directory, payloads)
-            outcome = run_isolated(
-                compute_streamed,
-                plugin.source_path,
-                plugin.source_hash,
-                paths,
-                timeout=timeout,
-                memory_bytes=memory_bytes,
-            )
+        outcome = _streamed_outcome(
+            Path(plugin.source_path), plugin.source_hash, payloads, timeout, memory_bytes
+        )
         return cast(
             pl.DataFrame,
             _plugin_outcome_value(outcome, timeout, memory_bytes=memory_bytes, rows=data.height),
@@ -341,6 +326,15 @@ def _merge_invariance_checks(
     )
 
 
+def _replay_plugin(plugin: FactorPlugin) -> FactorPlugin:
+    """Give only the shipped objects a worker locator, never an ID lookalike."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
+
+    if any(plugin is item for item in MINUTE_FACTOR_PLUGINS):
+        return replace(plugin, source_path=f"builtin:{plugin.factor_id}")
+    return plugin
+
+
 def _future_check(
     frame: pl.DataFrame,
     plugin: FactorPlugin,
@@ -357,32 +351,20 @@ def _future_check(
             message="至少需要 3 个未来截断点",
         )
     checked = _with_availability(frame, date_col)
+    plugin = _replay_plugin(plugin)
 
     def pipeline(data: pl.DataFrame) -> pl.DataFrame:
         if not plugin.source_path:
             return compute_plugin(data, plugin)
-        from quantide.factors.plugin_worker import compute_once
-        from quantide.factors.plugins import _plugin_budget, _plugin_outcome_value
-        from quantide.service.process_runner import run_isolated
+        from quantide.factors.plugins import _remote_compute
 
-        timeout, memory_bytes = _plugin_budget()
-        payload = worker_input_frame(
-            data,
-            plugin.required_columns,
-            bar_interval=plugin.bar_interval,
-            price_adjustment=plugin.price_adjustment,
-        )
-        outcome = run_isolated(
-            compute_once,
-            plugin.source_path,
+        return _remote_compute(
+            Path(plugin.source_path),
             plugin.source_hash,
-            payload,
-            timeout=timeout,
-            memory_bytes=memory_bytes,
-        )
-        return cast(
-            pl.DataFrame,
-            _plugin_outcome_value(outcome, timeout, memory_bytes=memory_bytes, rows=data.height),
+            tuple(plugin.required_columns),
+            plugin.bar_interval,
+            plugin.price_adjustment,
+            data,
         )
 
     cold_checks: list[AuditCheck] = []

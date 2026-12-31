@@ -4,9 +4,7 @@ import asyncio
 from typing import Any
 
 from fasthtml.common import *
-from fasthtml.common import (
-    Div,
-)
+from fasthtml.common import Div, Span
 from monsterui.all import *
 from starlette.requests import Request
 
@@ -50,7 +48,45 @@ def _get_paper_deploy_availability(req: Request) -> tuple[bool, str]:
         return False, "运行时未初始化，无法转仿真"
     if runtime.market_data is None:
         return False, "行情源未初始化，无法转仿真"
+    from quantide.service.market_data_hub import MarketDataHub
+    from quantide.service.preopen import require_source
+
+    try:
+        require_source(runtime.market_data)
+    except ValueError as exc:
+        return False, str(exc)
+    if isinstance(runtime.market_data, MarketDataHub):
+        if not runtime.market_data.is_running:
+            return False, "行情订阅服务未启动，无法转仿真"
     return True, ""
+
+
+def _paper_feed_notice(req: Request, deployed: Any) -> str:
+    """Report feed readiness separately from strategy admission, including external feeds."""
+    from quantide.core.market_time import market_today
+    from quantide.service.market_data_hub import MarketDataHub
+    from quantide.service.paper_support import exchange_naive
+
+    hub = _get_market_data(req)
+    if not isinstance(hub, MarketDataHub):
+        return ""
+    symbols = list(getattr(deployed, "symbols", []) or [])
+    quotes = hub.snapshot(symbols)
+    specs = getattr(_get_runtime(req), "adapters", None)
+    if (
+        not quotes
+        and specs
+        and not any(s.capability == "quote_publisher" for s in specs.list_specs())
+    ):
+        return "；未检测到实时行情源，请配置发布者或检查外部推送"
+    if not symbols or set(symbols) - set(hub.subscribed_symbols()):
+        return "；行情订阅尚未覆盖策略标的，请检查订阅"
+    ready = {
+        s
+        for s, q in quotes.items()
+        if (stamp := exchange_naive(q.ts)) and stamp.date() == market_today()
+    }
+    return "" if ready == set(symbols) else "；已订阅，等待当日行情（休市期间无新报价）"
 
 
 def _get_live_deploy_availability(req: Request) -> tuple[bool, str]:
@@ -86,13 +122,15 @@ def _get_live_accounts(req: Request) -> list[dict[str, Any]]:
 
 def _render_deploy_result(message: str, is_error: bool = False) -> Any:
     """渲染策略投放结果提示。"""
-    base_cls = "mt-3 rounded-lg px-3 py-2 text-sm"
-    cls = (
-        f"{base_cls} border border-red-200 bg-red-50 text-red-600"
-        if is_error
-        else f"{base_cls} border border-green-200 bg-green-50 text-green-600"
+    color = "border-red-200 text-red-700" if is_error else "border-emerald-200 text-emerald-800"
+    return Div(
+        Span("!" if is_error else "✓", aria_hidden="true", cls="font-semibold"),
+        Span(message, cls="min-w-0 break-all"),
+        role="alert" if is_error else "status",
+        id="deploy-result",
+        cls=f"mt-3 flex items-start gap-2 rounded-md border bg-white px-3 py-2 text-sm {color}",
+        hx_swap_oob="true",
     )
-    return Div(message, id="deploy-result", cls=cls, hx_swap_oob="true")
 
 
 def _load_backtest_run_config(portfolio_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:

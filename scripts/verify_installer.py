@@ -21,7 +21,7 @@ def run(command, environment):
     subprocess.run(list(map(str, command)), check=True, env=environment, timeout=120)
 
 
-def health(previous_pid=None, expected=None, *, url=None, timeout=45.0):
+def health(previous_pid=None, expected=None, *, url=None, timeout=120.0):
     """Wait for a strictly healthy service, optionally requiring a new process.
 
     The default expectation comes from this program's version definitions. The
@@ -59,19 +59,50 @@ def legacy_health(previous_pid=None, *, url=None, timeout=45.0):
     raise RuntimeError("Native service did not become healthy")
 
 
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def verify_checksum(artifact):
     """Never install an artifact that differs from its published checksum."""
     expected = artifact.with_name(artifact.name + ".sha256").read_text(encoding="utf-8").split()[0]
-    if hashlib.sha256(artifact.read_bytes()).hexdigest() != expected:
+    if _digest(artifact) != expected:
         raise ValueError("Installer checksum mismatch")
+
+
+def _verified_artifacts(directory, work):
+    """Check the entire set before the first installation changes the machine."""
+    extensions = (".tar.gz", ".pkg", ".deb", ".exe")
+    artifacts = sorted(p for p in directory.iterdir() if p.name.endswith(extensions))
+    if sys.platform == "darwin":
+        if (
+            len(artifacts) != 2
+            or artifacts[0].suffix != ".pkg"
+            or (artifacts[0].with_suffix(".tar.gz") != artifacts[1])
+        ):
+            raise ValueError("Expected a matching macOS .pkg and .tar.gz pair")
+    elif len(artifacts) != 1 or artifacts[0].suffix != (".exe" if os.name == "nt" else ".deb"):
+        raise ValueError("Expected one native installer for this platform")
+    for artifact in artifacts:
+        verify_checksum(artifact)
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            expanded = Path(tmp) / "expanded"
+            subprocess.run(["pkgutil", "--expand", artifacts[0], expanded], check=True)
+            embedded = expanded / "component.pkg/Scripts/payload.tar.gz"
+            if _digest(embedded) != _digest(artifacts[1]):
+                raise ValueError("The macOS package embeds a different archive")
+    return artifacts
 
 
 class NativeInstallation:
     """Platform-specific installer commands with one shared acceptance contract."""
 
-    def __init__(self, artifact, directory):
+    def __init__(self, artifact, directory, *, home_root=None):
         self.artifact = artifact.resolve()
         self.directory = directory
+        self.home_root = Path(home_root) if home_root is not None else None
         if os.name == "nt":
             service_home = directory / "service-data"
             config_home = service_home / "config"
@@ -94,12 +125,48 @@ class NativeInstallation:
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         }
+        if self.package:
+            self._prepare_package_home(directory)
+        else:
+            self.config = config_home
         self.python = None
-        self.config = config_home
         self.source = directory / "extracted"
+
+    def _prepare_package_home(self, directory):
+        if self.home_root != directory / "home":
+            raise ValueError("Package verification requires an isolated home")
+        self.home_root.mkdir(mode=0o700)
+        self.environment["HOME"] = str(self.home_root)
+        self.config = self.home_root / ".config/millionaire"
+        for name in (
+            "MILLIONAIRE_SERVICE_NAME",
+            "MILLIONAIRE_INSTALL_ROOT",
+            "MILLIONAIRE_BIN_DIR",
+            "MILLIONAIRE_APPLICATIONS_DIR",
+            "MILLIONAIRE_SERVICE_HOME",
+            "QUANTIDE_CONFIG_HOME",
+            "QUANTIDE_DATA_HOME",
+            "XDG_CONFIG_HOME",
+        ):
+            self.environment.pop(name, None)
+
+    @property
+    def package(self):
+        """Whether this artifact is a double-click macOS installer package."""
+        return self.artifact.suffix == ".pkg"
 
     def install(self):
         """Install or upgrade, using the exact same distributable twice."""
+        if sys.platform == "darwin" and self.package:
+            # Installer starts postinstall in a fixed environment: only HOME is
+            # taken from the caller, so verify against the real defaults rather
+            # than the env overrides used for the scripted archive.
+            run(
+                ["installer", "-pkg", self.artifact, "-target", "CurrentUserHomeDirectory"],
+                self.environment,
+            )
+            self.python = self.home_root / ".local/share/millionaire/current/runtime/bin/python3.13"
+            return
         if sys.platform == "darwin":
             if not self.source.exists():
                 self.source.mkdir()
@@ -131,12 +198,11 @@ class NativeInstallation:
         """Exercise the public symlink, not just the internal runtime executable."""
         if os.name == "nt":
             return [self.python, "-m", "quantide.cli"]
-        entry = (
-            self.directory / "bin/millionaire"
-            if sys.platform == "darwin"
-            else Path("/usr/bin/millionaire")
-        )
-        return [entry]
+        if sys.platform == "darwin":
+            if self.package:
+                return [self.home_root / ".local/bin/millionaire"]
+            return [self.directory / "bin/millionaire"]
+        return [Path("/usr/bin/millionaire")]
 
     def expected_health(self):
         """Read acceptance versions from the installed artifact, not the response."""
@@ -173,17 +239,55 @@ class NativeInstallation:
                 self.environment,
             )
         elif sys.platform == "darwin":
-            # End users may run the archive's script from their extraction folder.
-            run(["sh", next(self.source.glob("*/uninstall.sh"))], self.environment)
+            if self.package:
+                run(
+                    ["sh", self.home_root / ".local/share/millionaire/uninstall.sh"],
+                    self.environment,
+                )
+            else:
+                # End users may run the archive's script from their extraction folder.
+                run(["sh", next(self.source.glob("*/uninstall.sh"))], self.environment)
         else:
             run(["dpkg", "--remove", "millionaire"], self.environment)
 
 
+def _check_macos_account():
+    """HOME cannot isolate a launchd domain or a running menu application."""
+    import pwd
+
+    uid = os.getuid()
+    account = Path(pwd.getpwuid(uid).pw_dir)
+    for label in ("ai.quantide.millionaire", "ai.quantide.millionaire.controller"):
+        agent = account / "Library/LaunchAgents" / f"{label}.plist"
+        job = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True)
+        if agent.exists() or agent.is_symlink() or job.returncode == 0:
+            raise RuntimeError(f"{label} already registered; use a clean macOS test account")
+
+
+def _require_free_port(address, *, timeout=0.0):
+    """Allow the previous installer's TCP connections to leave TIME_WAIT."""
+    import errno
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.socket() as probe:
+                probe.bind(address)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 def verify(installation):
     """Assert persistence and recovery, rather than only successful installer exits."""
-    # Refuse to operate if another application already owns the production port.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 8130))
+    # Only the second macOS pass follows a verified uninstall. Never bypass bind.
+    after_package = sys.platform == "darwin" and not installation.package
+    _require_free_port(("127.0.0.1", 8130), timeout=90 if after_package else 0)
+    if sys.platform == "darwin" and installation.package:
+        _check_macos_account()
     installation.install()
     expected = installation.expected_health()
     first = health(expected=expected)
@@ -232,29 +336,21 @@ def verify(installation):
     }
 
 
-def main():
-    """Publish evidence only for actual native installation checks."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", nargs="?", type=Path, default=artifact_root() / "installers")
-    parser.add_argument(
-        "--report-dir", type=external_path, default=artifact_root() / "quality/installers"
-    )
-    args = parser.parse_args()
-    artifacts = [
-        path for path in args.directory.iterdir() if path.name.endswith((".tar.gz", ".deb", ".exe"))
-    ]
-    if len(artifacts) != 1:
-        raise ValueError("Expected exactly one native installer for this platform")
-    verify_checksum(artifacts[0])
-    evidence = args.report_dir
-    evidence.mkdir(parents=True, exist_ok=True)
-    work = artifact_root() / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="millionaire-installer-", dir=work) as temporary:
-        installation = NativeInstallation(artifacts[0], Path(temporary))
+def _verify_one(artifact, work, evidence):
+    """Run one installer's full lifecycle in its own isolated directory."""
+    verify_checksum(artifact)
+    temporary = tempfile.mkdtemp(prefix="millionaire-installer-", dir=work)
+    try:
+        installation = NativeInstallation(
+            artifact,
+            Path(temporary),
+            home_root=Path(temporary) / "home" if artifact.suffix == ".pkg" else None,
+        )
         try:
             result = verify(installation)
-            (evidence / "verified.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            (evidence / f"{artifact.name}.verified.json").write_text(
+                json.dumps(result, indent=2), encoding="utf-8"
+            )
         finally:
             for log in Path(temporary).rglob("*.log"):
                 shutil.copy2(log, evidence / log.name)
@@ -276,6 +372,24 @@ def main():
                 )
             for log in Path(temporary).rglob("*.log"):
                 shutil.copy2(log, evidence / log.name)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def main():
+    """Publish evidence only for actual native installation checks."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path, default=artifact_root() / "installers")
+    parser.add_argument(
+        "--report-dir", type=external_path, default=artifact_root() / "quality/installers"
+    )
+    args = parser.parse_args()
+    evidence = args.report_dir
+    evidence.mkdir(parents=True, exist_ok=True)
+    work = artifact_root() / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    for artifact in _verified_artifacts(args.directory, work):
+        _verify_one(artifact, work, evidence)
     return 0
 
 

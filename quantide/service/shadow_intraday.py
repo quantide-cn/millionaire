@@ -11,8 +11,14 @@ from loguru import logger
 
 from quantide.core.enums import FrameType
 from quantide.core.market_time import market_now
+from quantide.core.order_execution import stamp_submit_time
 from quantide.data.models.calendar import calendar
 from quantide.data.models.minute_bars import minute_bars
+from quantide.service.minute_checkpoint import (
+    checkpoint,
+    model_digest,
+    restore_checkpoint,
+)
 from quantide.service.model_store import model_store
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_support import (
@@ -221,6 +227,8 @@ def load_closed_bar_frame(
 
 
 def _model_hash(strategy: object) -> str:
+    if reference := getattr(strategy, "_model_ref", ""):
+        return str(reference).rsplit("/", 1)[-1]
     try:
         meta = model_store.metadata(getattr(strategy, "_model_key", ""))
         return meta.model_hash if meta else ""
@@ -327,6 +335,7 @@ class IntradayShadowRunner:
             bars=bars,
             shadow_state=result.get("shadow_state"),
             processed_intent_ids=result.get("processed_intent_ids"),
+            checkpoint_state=result.get("checkpoint"),
         )
         return True
 
@@ -366,8 +375,15 @@ class IntradayShadowRunner:
             execution_plan=getattr(runtime, "execution_plan", None),
         )
         if self._new_session(state, bar_slot):
-            broker.settle_t1()
+            self._roll_session(broker, state, bar_slot)
         return broker
+
+    def _roll_session(
+        self, broker: ShadowBroker, state: dict[str, Any], bar_slot: datetime.datetime
+    ) -> None:
+        previous = parse_bar_slot(str(state.get("last_bar_slot") or ""))
+        broker.adjust_session(previous.date() if previous else None)
+        broker.settle_t1()
 
     def _execute_replay_strategy(
         self,
@@ -422,15 +438,26 @@ class IntradayShadowRunner:
         broker = self._build_replay_broker(
             runtime, bar_slot, frame, state, config, strategy_cls=strategy_cls
         )
+        if broker.missing_factors:
+            logger.warning("{} 等待持仓复权因子：{}", bar_slot, broker.missing_factors)
+            return None
         intent_ids = self._process_intents(runtime, broker, bar_slot)
         strategy = build_shadow_strategy(runtime, broker, bar_slot.date(), config)
         if strategy is None:
             _record_shadow_signal(runtime, None, bar_slot, store=self.store, error="策略未就绪")
             return None
+        restore_checkpoint(self.store, runtime.runtime_id, "dry_run", strategy, bar_slot)
         if not self._execute_replay_strategy(runtime, broker, strategy, bar_slot, config):
             return None
         _record_shadow_signal(runtime, strategy, bar_slot, store=self.store)
+        return self._replay_result(strategy, broker, intent_ids)
+
+    @staticmethod
+    def _replay_result(
+        strategy: Any, broker: ShadowBroker, intent_ids: list[str]
+    ) -> dict[str, Any]:
         positions = position_snapshots(broker)
+        trained = checkpoint(strategy)
         state_bar = {
             "source": "dry_run",
             "nav": broker.total_assets,
@@ -438,10 +465,11 @@ class IntradayShadowRunner:
             "market_value": broker.total_assets - broker.cash,
             "positions": positions,
             "trades": list(broker.trades),
-            "model_hash": _model_hash(strategy),
+            "model_hash": model_digest(trained) if trained else _model_hash(strategy),
         }
         return {
             "dry_run": state_bar,
+            "checkpoint": trained,
             "shadow_state": {"cash": broker.cash, "positions": positions},
             "processed_intent_ids": intent_ids,
         }
@@ -471,14 +499,15 @@ class IntradayShadowRunner:
             if signal_bar >= bar_slot:
                 continue
             try:
-                kwargs = dict(row.get("kwargs") or {})
                 # The intent's target bar is the instant the order becomes
                 # executable (the bucket open).  Using the replay label would
                 # book the fill half an hour late, at the bucket's close.
                 target_bar = parse_bar_slot(str(row.get("target_bar") or ""))
-                kwargs["order_time"] = target_bar or bar_slot
+                args, kwargs = stamp_submit_time(
+                    tuple(row["args"]), row["kwargs"], target_bar or bar_slot
+                )
                 method = getattr(broker, str(row["method"]))
-                asyncio.run(method(*(row.get("args") or []), **kwargs))
+                asyncio.run(method(*args, **kwargs))
                 processed.append(str(row["intent_id"]))
             except Exception as exc:
                 self.store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))

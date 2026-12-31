@@ -1,43 +1,8 @@
-"""sqlite 数据库封装类及ORM。开启 wal和多线程访问模式。初始化数据库表。
+"""SQLite stores for orders, trades, positions, portfolios and application state.
 
-本模块定义了常用的数据模型，比如 Order, Trade, Position, Asset 等。同时还通过 Model class
-实现了ORM。
-
-## 01 Model class 及数据库表定义
-
-sqlite_utils 赋予应用无须事先创建表结构的能力，但是，为了性能和数据类型精确性考虑，
-手动创建数据库表是更好的方式。
-
-Model class 自动将 dataclass 转换为数据库字段(schema)声明，从而可以用于创建数据库表结构（基于
-sqlite_utils）。与 sqlalchemy 不同之处在于，我们利用 dataclass
-的字段类型注解来自动推导数据库字段类型，而无须使用额外的语法。
-
-具体的Entity 在继承 Entity 之后，可根据需要改写__post_init__方法，以完成数据库类型与 python
-类型的转换。
-
-Example:
-```python
-db = SQLiteDB("path/to/sqlite.db")
-
-order = OrderModel(...)
-db["orders"].insert(order)
-```
-
-所有读写操作都代理给 sqlite_utils 库的 Database 对象。
-
-## API惯例
-
-get_表明通过主键查询
-get_*_by_*表明通过某个字段查询
-*_all 表明查询所有数据
-
-## 并发和多线程安全
-
-数据库启用了 wal 模式，支持多进程、多线程并发读写。在高并发情况下，可能遇到 busy timeout
-错误，此时需要进行重试，暂未实现。
-
-本方案实现了一个基于线程的连接池。每一个线程都有自己的数据库连接，
-因此不需要锁可以在多线程环境下并发执行。在使用时无须考虑申请和释放，直接使用 db 实例对象即可。
+Each worker owns one connection. The registry supports coordinated shutdown
+after workers have stopped. Thread-local lifetime tokens retire idle handles
+when short-lived workers exit. WAL allows concurrent readers and writers.
 """
 
 import datetime
@@ -72,6 +37,7 @@ from quantide.data.models.entities import (
 )
 from quantide.data.models.strategy_config import StrategyConfig, StrategyInfo
 from quantide.data.models.sync_task import DataSyncTask
+from quantide.data.sqlite_lifetime import ConnectionLifetime
 
 T = TypeVar("T")
 
@@ -172,6 +138,7 @@ class SQLiteDB:
             finally:
                 self._connections.discard(conn)
                 del self._thread_local.conn
+                self._thread_local.__dict__.pop("lifetime", None)
                 if hasattr(self._thread_local, "db"):
                     del self._thread_local.db
                 if hasattr(self._thread_local, "generation"):
@@ -234,7 +201,7 @@ class SQLiteDB:
         )
         if self.db_path != ":memory:":
             connection.execute("PRAGMA busy_timeout = 30000")
-        self._connections.add(connection)
+        self._thread_local.lifetime = ConnectionLifetime(connection, self._connections, self._lock)
         return connection
 
     def close(self) -> None:
@@ -312,28 +279,21 @@ class SQLiteDB:
         return getattr(self.db, name)
 
     def upsert_positions(self, positions: Iterable[Position] | Position) -> None:
-        """保存(更新)持仓信息
-
-        Args:
-            positions: 持仓信息或持仓信息列表
-        """
+        """保存(更新)持仓信息。"""
         if isinstance(positions, Position):
             self["positions"].upsert(positions.to_dict(), pk=Position.__pk__)
         else:
             self["positions"].upsert_all([p.to_dict() for p in positions], pk=Position.__pk__)
 
     def replace_positions(
-        self,
-        portfolio_id: str,
-        dt: datetime.date,
-        positions: Iterable[Position],
+        self, portfolio_id: str, dt: datetime.date, positions: Iterable[Position]
     ) -> None:
         """Replace the complete position snapshot for one portfolio/date.
 
-        ``upsert_positions`` only inserts or updates rows.  A position that is
-        sold to zero during the day would otherwise remain in the table and be
-        picked up by the next history-fill run as a ghost holding.  Every date
-        must therefore be written as a complete end-of-day snapshot.
+        ``upsert_positions`` only inserts or updates rows.  A position sold to
+        zero during the day would otherwise remain in the table and be picked
+        up by the next history-fill run as a ghost holding, so every date is
+        written as a complete end-of-day snapshot.
         """
         portfolio_ledger.replace_positions(self.db.conn, portfolio_id, dt, positions)
 
@@ -346,6 +306,12 @@ class SQLiteDB:
     ) -> None:
         """Commit execution and account facts atomically."""
         portfolio_ledger.save_execution(self.db.conn, order, trade, asset, positions)
+
+    def save_backtest_fill(
+        self, order: Order, trade: Trade, asset: Asset, positions: Iterable[Position]
+    ) -> None:
+        """Commit a backtest fill, order status and account snapshot atomically."""
+        portfolio_ledger.save_fill(self.db.conn, order, trade, asset, positions)
 
     def get_positions(
         self, dt: datetime.date | None = None, portfolio_id: str | None = None

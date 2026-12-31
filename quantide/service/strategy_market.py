@@ -15,7 +15,6 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -65,8 +64,15 @@ def read_sample_frame(root: Path, key: str) -> pl.DataFrame:
     return pl.read_parquet(root / SAMPLE_FILES[key])
 
 
+def _stock_only(frame: pl.DataFrame) -> pl.DataFrame:
+    """Drop non-stock fixture rows (indices) from the tradable replay market."""
+    if frame.is_empty() or "sec_type" not in frame.columns:
+        return frame
+    return frame.filter(pl.col("sec_type").cast(pl.Utf8) == "stock")
+
+
 def daily_sessions(root: Path) -> list[dt.date]:
-    dates = read_sample_frame(root, "bars_1d")["date"].to_list()
+    dates = _stock_only(read_sample_frame(root, "bars_1d"))["date"].to_list()
     return sorted({value for value in dates if isinstance(value, dt.date)})
 
 
@@ -84,12 +90,12 @@ def monthly_sessions(root: Path) -> list[dt.date]:
 
 
 def minute_sessions(root: Path) -> list[dt.date]:
-    dates = read_sample_frame(root, "bars_30m")["date"].to_list()
+    dates = _stock_only(read_sample_frame(root, "bars_30m"))["date"].to_list()
     return sorted({value.date() for value in dates})
 
 
 def asset_sessions(root: Path, key: str, as_date: bool) -> dict[str, set[dt.date]]:
-    frame = read_sample_frame(root, key)
+    frame = _stock_only(read_sample_frame(root, key))
     grouped: dict[str, set[dt.date]] = {}
     for asset, value in zip(frame["asset"].to_list(), frame["date"].to_list(), strict=True):
         day = value.date() if as_date else value
@@ -219,25 +225,32 @@ def daily_with_aux(root: Path) -> pl.DataFrame:
     tunnel window must be tradable for every asset it can select, so limits and
     the adjustment factor are forward-filled per asset (never invented before
     an asset's first row) and only the missing ST flag defaults to ``False``.
+    Index rows exist only for provider fixture coverage; the offline market
+    keeps stocks because production index bars live in their own store.
     """
-    bars = read_sample_frame(root, "bars_1d")
-    limits = read_sample_frame(root, "limit_price")
-    factors = read_sample_frame(root, "adj_factor")
-    status = read_sample_frame(root, "st_status")
-    merged = (
-        bars.join(
+    from quantide.data.datasets.samples import read_sample
+
+    bars = _stock_only(read_sample("bars:1d", root=root))
+    if not {"up_limit", "down_limit"}.issubset(bars.columns):
+        limits = read_sample_frame(root, "limit_price")
+        bars = bars.join(
             limits.select(["date", "asset", "up_limit", "down_limit"]),
             on=["date", "asset"],
             how="left",
         )
-        .join(factors.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left")
-        .join(
+    if "adjust" not in bars.columns:
+        factors = read_sample_frame(root, "adj_factor")
+        bars = bars.join(
+            factors.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left"
+        )
+    if "is_st" not in bars.columns:
+        status = read_sample_frame(root, "st_status")
+        bars = bars.join(
             status.select(["date", "asset", "is_st"]).unique(["date", "asset"]),
             on=["date", "asset"],
             how="left",
         )
-        .sort(["asset", "date"])
-    )
+    merged = bars.sort(["asset", "date"])
     merged = merged.with_columns(
         *(
             pl.col(name).forward_fill().backward_fill().over("asset")
@@ -258,7 +271,7 @@ def daily_with_aux(root: Path) -> pl.DataFrame:
 
 def minute_window(root: Path, start: dt.date, end: dt.date) -> pl.DataFrame:
     """Return closed 30m bars with naive exchange-local timestamps."""
-    bars = read_sample_frame(root, "bars_30m")
+    bars = _stock_only(read_sample_frame(root, "bars_30m"))
     frame = bars.filter(
         (pl.col("date").dt.date() >= start) & (pl.col("date").dt.date() <= end)
     ).select(["date", "asset", "open", "high", "low", "close", "volume", "amount"])
@@ -293,7 +306,7 @@ def write_calendar(root: Path, target: Path, sessions: Sequence[dt.date] | None 
 
 
 def write_stock_list(root: Path, target: Path) -> None:
-    read_sample_frame(root, "security_list").write_parquet(target)
+    _stock_only(read_sample_frame(root, "security_list")).write_parquet(target)
 
 
 @contextmanager
@@ -328,11 +341,49 @@ def offline_market(
     time, so replacing module attributes would only patch some readers.  The
     singletons themselves are connected instead, which every reader sees.
     """
-    restore = _connect_market(daily, minutes, calendar_path, stock_path, scratch)
+    from quantide.data.opening_factors import offline_replay
+
+    with _preserve_market_stores():
+        _clear_strategy_caches()
+        intents = _isolate_intents(scratch)
+        token = offline_replay.set(True)
+        try:
+            _connect_market(daily, minutes, calendar_path, stock_path, scratch)
+            yield
+        finally:
+            offline_replay.reset(token)
+            for module, store in intents:
+                module.monthly_intent_store = store
+            _clear_strategy_caches()
+
+
+@contextmanager
+def _preserve_market_stores() -> Iterator[None]:
+    """Restore existing bindings even if connecting the replay fails partway.
+
+    DailyBars.connect reinitializes the whole ParquetStorage in place. Save
+    the original attributes by reference, including paths, partition schema,
+    fetcher and date index. No market frame needs to be copied.
+    """
+    import quantide.data as data_package
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.daily_basic import daily_basic
+    from quantide.data.models.minute_bars import minute_bars
+    from quantide.data.models.stocks import stock_list
+
+    models: tuple[Any, ...] = (calendar, daily_bars, stock_list, daily_basic, minute_bars)
+    states = [(model, vars(model).copy()) for model in models]
+    minute_store = data_package._minute_bars_store
+    index_weight = data_package._index_weight_store
     try:
+        calendar.set_session_close_times(calendar._close_times)
         yield
     finally:
-        restore()
+        for model, state in states:
+            model.__dict__ = state
+        data_package._minute_bars_store = minute_store
+        data_package.install_index_weight_store(index_weight)
 
 
 def _connect_market(
@@ -341,82 +392,22 @@ def _connect_market(
     calendar_path: Path,
     stock_path: Path,
     scratch: Path,
-) -> Any:
-    """Point the singletons at the offline market and return an undo callback."""
+) -> None:
     import quantide.data as data_package
-    from quantide.data import install_index_weight_store
     from quantide.data.models.calendar import calendar
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
-    from quantide.data.models.minute_bars import minute_bars
     from quantide.data.models.stocks import stock_list
 
     daily_path = scratch / "daily" / "part-0.parquet"
     daily_path.parent.mkdir(parents=True, exist_ok=True)
     daily.write_parquet(daily_path)
-    _clear_strategy_caches()
-    state = _MarketState(
-        calendar=_calendar_snapshot(calendar),
-        stock=stock_list.data,
-        basic=(daily_basic._data, daily_basic._loaded),
-        minutes=minute_bars._store,
-        intents=_isolate_intents(scratch),
-        daily=_daily_dates_snapshot(daily_bars),
-        minute_store=data_package._minute_bars_store,
-        index_weight=None,
-    )
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
-    daily_basic.load(
-        scratch / "daily_basic.parquet"
-        if (scratch / "daily_basic.parquet").exists()
-        else scratch / "absent-daily-basic.parquet"
-    )
-    state.minute_store = _connect_minutes(minutes, scratch)
-    state.index_weight = install_index_weight_store(_isolate_index_weight(scratch, calendar))
-
-    def restore() -> None:
-        _restore_market(state)
-
-    return restore
-
-
-@dataclass
-class _MarketState:
-    """What the shared singletons looked like before a tunnel run."""
-
-    calendar: dict[str, Any]
-    stock: Any
-    basic: tuple[Any, bool]
-    minutes: Any
-    intents: list[tuple[Any, Any]]
-    daily: tuple[Any, Any]
-    #: The package-level minute store the coverage preflight reads.
-    minute_store: Any = None
-    #: R-11: the package-level index-weight store the ``index_pit`` universe reads.
-    index_weight: Any = None
-
-
-def _restore_market(state: _MarketState) -> None:
-    import quantide.data as data_package
-    from quantide.data import install_index_weight_store
-    from quantide.data.models.calendar import calendar
-    from quantide.data.models.daily_bars import daily_bars
-    from quantide.data.models.daily_basic import daily_basic
-    from quantide.data.models.minute_bars import minute_bars
-    from quantide.data.models.stocks import stock_list
-
-    _daily_dates_restore(daily_bars, state.daily)
-    daily_bars._initialized = False
-    minute_bars._store = state.minutes
-    data_package._minute_bars_store = state.minute_store
-    install_index_weight_store(state.index_weight)
-    for module, store in state.intents:
-        module.monthly_intent_store = store
-    _calendar_restore(calendar, state.calendar)
-    stock_list._data = state.stock
-    daily_basic._data, daily_basic._loaded = state.basic
+    daily_basic.connect(scratch / "daily_basic.parquet").load()
+    data_package._minute_bars_store = _connect_minutes(minutes, scratch)
+    data_package.install_index_weight_store(_isolate_index_weight(scratch, calendar))
 
 
 def _clear_strategy_caches() -> None:
@@ -438,53 +429,8 @@ def _clear_strategy_caches() -> None:
         cache.clear()
 
 
-def _daily_dates_snapshot(daily_bars: Any) -> tuple[Any, Any]:
-    """Return the daily store's own date index and last-update stamp.
-
-    ``connect()`` rebuilds them for the tunnel's market; leaving them behind
-    would make the *next* reader believe the sample's dates are still loaded.
-    """
-    dates = getattr(daily_bars, "_dates", None)
-    updated = getattr(daily_bars, "_last_update_time", None)
-    return (dates, updated)
-
-
-def _daily_dates_restore(daily_bars: Any, state: tuple[Any, Any]) -> None:
-    dates, updated = state
-    if dates is not None:
-        daily_bars._dates = dates
-    daily_bars._last_update_time = updated
-
-
-def _calendar_snapshot(calendar: Any) -> dict[str, Any]:
-    return {
-        "path": calendar._path,
-        "data": calendar._data,
-        "day_frames": calendar.day_frames,
-        "week_frames": calendar.week_frames,
-        "month_frames": calendar.month_frames,
-        "minute_frames": getattr(calendar, "minute_level_frames", None),
-        "ticks": getattr(calendar, "ticks", None),
-        "close_times": dict(getattr(calendar, "_close_times", {}) or {}),
-    }
-
-
-def _calendar_restore(calendar: Any, state: dict[str, Any]) -> None:
-    calendar._path = state["path"]
-    calendar._data = state["data"]
-    calendar.day_frames = state["day_frames"]
-    calendar.week_frames = state["week_frames"]
-    calendar.month_frames = state["month_frames"]
-    if hasattr(calendar, "_close_times"):
-        calendar._close_times = dict(state.get("close_times") or {})
-
-
 def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
-    """Point the minute model and coverage store at the sliced bars.
-
-    Returns the coverage store that was installed, so the caller can restore
-    the package-level reference the preflight reads.
-    """
+    """Connect the sliced minute bars and return the new coverage store."""
     from quantide.data.models.calendar import calendar
     from quantide.data.models.minute_bars import minute_bars
     from quantide.data.stores.minute_bars import MinuteBarsStore
@@ -492,13 +438,10 @@ def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
     if minutes is None:
         minute_bars._store = None
         return None
-    import quantide.data as data_package
-
     store = MinuteBarsStore(scratch / "minute30", calendar)
     if not minutes.is_empty():
         store.append_data(minutes)
     minute_bars.connect(store)
-    data_package._minute_bars_store = store
     return store
 
 
@@ -550,6 +493,17 @@ def _intent_modules() -> list[Any]:
     from quantide.strategies.example import lightgbm_1m, monthly_ma
 
     return [monthly_intents, lightgbm_1m, monthly_ma]
+
+
+def missing_sample_assets(config: dict[str, Any], daily: pl.DataFrame) -> tuple[str, ...]:
+    """Compare explicit symbols with the replay market after its coverage filters."""
+    from quantide.service.shadow_support import config_symbols
+
+    symbols = config_symbols(config)
+    if not symbols:
+        return ()
+    available = set(daily["asset"].unique().to_list())
+    return tuple(sorted(set(symbols) - available))
 
 
 def restrict_market(

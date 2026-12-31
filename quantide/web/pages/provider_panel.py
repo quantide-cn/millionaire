@@ -9,12 +9,29 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from fasthtml.common import H3, Div, P, Span, Table, Tbody, Td, Th, Thead, Tr
+from fasthtml.common import (
+    H3,
+    Details,
+    Div,
+    Form,
+    Input,
+    P,
+    Span,
+    Summary,
+    Table,
+    Tbody,
+    Td,
+    Th,
+    Thead,
+    Tr,
+)
+from fasthtml.common import Button as ActionButton
 
 from quantide.data.datasets.schema import CORE_DATASETS, OPTIONAL_DATASETS, DatasetId
 
 _STATUS_TONES = {
     "PASS": "bg-emerald-50 text-emerald-700 border-emerald-200",
+    "ACCEPTED": "bg-emerald-50 text-emerald-700 border-emerald-200",
     "FAIL": "bg-red-50 text-red-700 border-red-200",
     "INCONCLUSIVE": "bg-amber-50 text-amber-700 border-amber-200",
     "STALE": "bg-slate-100 text-slate-700 border-slate-300",
@@ -22,6 +39,7 @@ _STATUS_TONES = {
 }
 _STATUS_LABELS = {
     "PASS": "通过",
+    "ACCEPTED": "已接受轻微差异",
     "FAIL": "未通过",
     "INCONCLUSIVE": "证据不足",
     "STALE": "已过期",
@@ -58,6 +76,21 @@ def _status_cell(provider: dict[str, Any]) -> Any:
     )
 
 
+def _connect_action(provider: dict[str, Any], owner: str | None) -> Any:
+    """Offer 接入/切换 only for a current PASS/ACCEPTED provider not already owning."""
+    if owner == provider["provider_id"] or provider.get("status") not in {"PASS", "ACCEPTED"}:
+        return ""
+    label = "切换" if owner else "接入"
+    return Form(
+        Input(type="hidden", name="provider_id", value=provider["provider_id"]),
+        ActionButton(label, type="submit", cls="q-btn q-btn--sm q-btn--ghost"),
+        action="/system/datasource/provider/connect",
+        method="post",
+        cls="inline-flex",
+        data_provider_connect=provider["provider_id"],
+    )
+
+
 def _capability_rows(
     provider: dict[str, Any], capability: dict[str, Any], enabled: dict[str, str]
 ) -> list[Any]:
@@ -79,6 +112,7 @@ def _capability_rows(
                     "已启用" if is_owner else (owner or "—"),
                     cls="px-3 py-2 text-sm text-gray-600",
                 ),
+                Td(_connect_action(provider, owner), cls="px-3 py-2 text-sm"),
             )
         )
     return rows
@@ -103,7 +137,7 @@ def provider_panel(listing: dict[str, Any]) -> Any:
             else f"{error}（请检查、修复或重置 registry.json 注册表文件后刷新页面）"
         )
         return Div(
-            H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+            H3("自定义数据源（可选）", cls="text-base font-semibold mb-2"),
             Div(
                 P("数据源注册表加载失败，已停止渲染可用列表：", cls="font-semibold text-red-800"),
                 P(guidance, cls="text-sm text-red-700 mt-1"),
@@ -111,7 +145,7 @@ def provider_panel(listing: dict[str, Any]) -> Any:
                 role="alert",
                 data_provider_error="1",
             ),
-            cls="p-6 bg-white rounded-lg shadow",
+            cls="card p-5",
             data_provider_panel="1",
         )
     rows = _rows(listing)
@@ -122,7 +156,15 @@ def provider_panel(listing: dict[str, Any]) -> Any:
                 Tr(
                     *[
                         Th(label, cls="px-3 py-2 text-left text-xs text-gray-500")
-                        for label in ("数据集", "市场", "周期", "Provider", "风洞", "启用")
+                        for label in (
+                            "数据类型",
+                            "市场",
+                            "周期",
+                            "自定义数据源",
+                            "风洞验证",
+                            "启用状态",
+                            "操作",
+                        )
                     ]
                 )
             ),
@@ -130,10 +172,12 @@ def provider_panel(listing: dict[str, Any]) -> Any:
             cls="min-w-full divide-y divide-gray-200",
         )
         if rows
-        else P(
-            "尚未发现 Provider。运行 millionaire provider init 生成模板，"
-            "通过 provider check 后即可在此启用。",
-            cls="text-sm text-gray-500",
+        else Details(
+            Summary("如何接入自己的数据？", cls="cursor-pointer text-sm text-gray-600"),
+            P(
+                "在命令行用 millionaire provider init 创建数据源插件，再通过风洞验证、注册并启用。",
+                cls="mt-2 text-sm text-gray-500",
+            ),
             data_provider_empty="1",
         )
     )
@@ -153,16 +197,17 @@ def provider_panel(listing: dict[str, Any]) -> Any:
         else Span("")
     )
     return Div(
-        H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+        H3("自定义数据源（可选）", cls="text-base font-semibold mb-2"),
         P(
-            "每个（数据集, 市场, 周期）同时只启用一个 Provider；"
-            "只有当前风洞通过（PASS）的 Provider 可启用。",
+            "同一市场、周期和数据类型只能启用一个通过风洞验证的自定义数据源。"
+            if rows
+            else "还没有接入自定义数据源。只使用内置行情时，无需在这里设置。",
             cls="text-sm text-gray-500 mb-3",
         ),
         _consistency_banner(),
         Div(body, cls="overflow-x-auto"),
         diagnostics,
-        cls="p-6 bg-white rounded-lg shadow",
+        cls="card p-5",
         data_provider_panel="1",
     )
 
@@ -222,3 +267,33 @@ def enable_from_form(provider_id: str, dataset: str, market: str, interval: str 
         summary = str(consistency.get("rule_summary") or "")
         return f"已启用 {key} → {provider_id}（30m/日线一致性 {status}：{summary}）"
     return f"已启用 {key} → {provider_id}"
+
+
+def connect_from_form(provider_id: str) -> str:
+    """Run the shared preflight/rebase/enable/append-sync switch from the page."""
+    from quantide.service.provider_switch import (
+        clear_preview_cache,
+        connect_provider,
+    )
+
+    try:
+        record = connect_provider(provider_id)
+    except Exception as exc:
+        return f"接入失败：{exc}"
+    finally:
+        clear_preview_cache()
+    if record.get("status") != "succeeded":
+        message = f"接入失败：{record.get('error') or '未知原因'}"
+        if record.get("rolled_back"):
+            message += "；已回滚已写入的注册表与复权因子"
+        return message
+    factor = record.get("factor_rebase")
+    assets = factor.get("assets") if isinstance(factor, dict) else []
+    keys = record.get("enabled_keys") or []
+    message = f"已接入 {provider_id}：启用 {len(keys)} 个切片"
+    if assets:
+        message += f"，换算 {len(assets)} 个资产的复权因子"
+    sync = record.get("sync_task")
+    if isinstance(sync, dict) and sync.get("task_id"):
+        message += f"，同步任务 {sync['task_id']}"
+    return message + "。"

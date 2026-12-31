@@ -40,6 +40,9 @@ class _Result:
 
 @pytest.fixture
 def isolated_budget(tmp_path, monkeypatch):
+    from quantide.data.baostock_factors import baostock_events
+
+    monkeypatch.setattr(baostock_events, "path", tmp_path / "events.db")
     monkeypatch.setattr(baostock_minute, "get_app_config_dir", lambda: tmp_path)
     return tmp_path
 
@@ -106,6 +109,24 @@ def test_daily_adjust_factor_merges_event_rows(fake_baostock, isolated_budget, m
     assert frame.iloc[0]["adjust"] == pytest.approx(1.25)
 
 
+def test_events_carry_across_batches_without_looking_ahead(isolated_budget) -> None:
+    from quantide.data.baostock_factors import BaoStockEvents
+
+    events = BaoStockEvents()
+    events.path = isolated_budget / "events.db"
+    days = pd.date_range("2024-01-02", periods=4)
+    bars = pd.DataFrame({"date": days, "asset": "600001.SH"})
+    changes = bars.iloc[[1, 3]].assign(adjust=[2.0, 3.0])
+    assert events.expand(bars, changes)["adjust"].tolist() == [1, 2, 2, 3]
+    restarted = BaoStockEvents()
+    restarted.path = events.path
+    empty = changes.iloc[:0]
+    assert restarted.expand(bars.iloc[[2]], empty)["adjust"].tolist() == [2]
+    assert restarted.expand(bars.assign(asset="000001.SZ"), empty)["adjust"].tolist() == [1] * 4
+    with pytest.raises(ValueError, match="因子无效"):
+        restarted.expand(bars, changes.assign(adjust=0))
+
+
 def test_calendar_and_stock_list_are_sqep_shaped(fake_baostock, isolated_budget, monkeypatch) -> None:
     calendar_result = _Result(
         ["calendar_date", "is_trading_day"],
@@ -140,9 +161,9 @@ def test_daily_bars_errors_are_separated_and_blacklist_freezes(
     monkeypatch.setattr(
         fake_baostock,
         "query_daily_history_k_AStock",
-        lambda **_kwargs: _Result(DAILY_FIELDS, [], error="频率超限"),
+        lambda **_kwargs: SimpleNamespace(error_code="10001011", error_msg=""),
     )
-    with pytest.raises(BaostockThrottledError, match="黑名单|频率|冻结"):
+    with pytest.raises(BaostockThrottledError, match="10001011"):
         BaostockDailyFetcher().fetch_bars(day)
     state = BaostockDailyFetcher()._budget.status()
     assert state["freezes"] == 1

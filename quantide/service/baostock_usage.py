@@ -18,6 +18,7 @@ from pathlib import Path
 
 from quantide.config.paths import get_app_config_dir
 from quantide.core.market_time import market_now
+from quantide.data.fetchers.baostock_budget import blacklist_id
 from quantide.data.fetchers.baostock_minute import DEFAULT_DAILY_BUDGET
 
 BUDGET_FILENAME = "baostock-budget.json"
@@ -39,6 +40,7 @@ class BaostockUsage:
     day: str = ""
     stale: bool = False
     blocked_until: str = ""
+    blacklist_id: str = ""
 
 
 def budget_path() -> Path:
@@ -119,17 +121,19 @@ def read_local_usage(
     day_value = payload.get("day")
     day = _parse_day(day_value)
     used = _parse_used(payload.get("used"))
-    if day is None or used is None:
+    sessions = _parse_used(payload.get("sessions", 0))
+    if day is None or used is None or sessions is None:
         return BaostockUsage(state="unreadable", used_today=None)
 
     today = moment.date()
     stale = day != today
     return BaostockUsage(
         state="ok",
-        used_today=0 if stale else used,
+        used_today=0 if stale else used + 2 * sessions,
         day=day.isoformat(),
         stale=stale,
         blocked_until=_active_freeze(payload.get("blocked_until"), moment),
+        blacklist_id=blacklist_id(payload),
     )
 
 
@@ -147,9 +151,59 @@ def usage_lines(usage: BaostockUsage) -> tuple[str, str]:
     elif usage.stale:
         headline = f"{OPEN_NOTE}：最近记录 {usage.day}，今日暂无请求"
     else:
-        headline = f"{OPEN_NOTE}：今日已用 {usage.used_today} 次"
+        headline = f"{OPEN_NOTE}：BaoStock 今日已用 {usage.used_today} 次"
 
     detail = f"仅本机计数，{LIMIT_SCOPE_NOTE}；{REMOTE_QUOTA_NOTE}。"
-    if usage.blocked_until:
+    if usage.blacklist_id:
+        detail += "黑名单保护已暂停自动访问，请联系 BaoStock 管理员解封。"
+    elif usage.blocked_until:
         detail += f"本地记录显示请求冻结至 {usage.blocked_until}。"
     return headline, detail
+
+
+def throttle_diagnostic_text(usage: BaostockUsage | None = None) -> str:
+    """Return a diagnostic line only when BaoStock throttling/freeze is active."""
+    current = usage if usage is not None else read_local_usage()
+    if current.blacklist_id:
+        return (
+            "BaoStock 黑名单保护已暂停自动访问。请在官网核实出口 IP 的限制记录，"
+            "联系官方 QQ 群管理员解封，然后在系统维护的数据源页验证连接。"
+        )
+    if not current.blocked_until:
+        return ""
+    used = f"（本机今日已预留 {current.used_today} 次）" if current.used_today is not None else ""
+    return (
+        f"BaoStock 已触发限流保护{used}，本机暂停请求至 {current.blocked_until}，"
+        "到期后可重试。若 IP 被列入黑名单，请联系 BaoStock 管理员解封。"
+    )
+
+
+def active_minute_uses_baostock() -> bool:
+    """Return True unless Tushare is configured with confirmed ``stk_mins`` permission."""
+    from quantide.config.settings import get_data_source, get_tushare_token
+    from quantide.service.data_source_access import cached_tushare_minute_permission
+
+    try:
+        source = str(get_data_source() or "").strip().lower()
+        token = str(get_tushare_token() or "").strip()
+        if source != "baostock" and token and cached_tushare_minute_permission(token) is True:
+            return False
+    except Exception:
+        return True
+    return True
+
+
+def active_sync_uses_baostock(minute30_mode: str | None = None) -> bool:
+    """Return True when the active initialization/sync run actually touches BaoStock."""
+    from quantide.data.fetchers.registry import get_data_fetcher
+
+    try:
+        fetcher = get_data_fetcher()
+        daily_primary = getattr(fetcher, "primary_source_for", None)
+        if callable(daily_primary) and str(daily_primary("daily_bars") or "") == "baostock":
+            return True
+    except Exception:
+        return True
+    if str(minute30_mode or "").strip() == "none":
+        return False
+    return active_minute_uses_baostock()

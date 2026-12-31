@@ -92,3 +92,21 @@ def test_app_factory_mounts_risk_events_route():
     paths = {getattr(route, "path", "") for route in app.routes}
 
     assert "/system/risk-events" in paths
+
+
+def test_retired_alarm_is_labelled_in_header_and_risk_center():
+    from quantide.web.components.header import _build_recent_alert_items
+
+    events = [
+        {
+            "severity": "critical",
+            "title": "策略行情缺失",
+            "message": "原始告警内容",
+            "blocked": False,
+            "resolution": "策略行情缺失（休市日误报，已关闭）",
+        }
+    ]
+    for build in (runtime_support._build_risk_event_rows, _build_recent_alert_items):
+        html = to_xml(build(events)[0])
+        assert "休市日误报，已关闭" in html and "原始告警内容" in html
+        assert "critical" not in html

@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from types import SimpleNamespace
 
@@ -426,35 +427,39 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "data_source": "tushare",
             "tushare_token": "ts-token",
             "history_years": 3,
-            "minute30_mode": "example_pool",
+            "minute30_mode": "all_shsz",
         }
     ]
     assert fake_wizard.updated_step == 6
 
 
 @pytest.mark.asyncio
-async def test_handle_step_data_setup_requires_tushare_token(monkeypatch):
+async def test_handle_step_data_setup_blank_token_uses_baostock(monkeypatch):
     fake_wizard = FakeInitWizard()
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
 
-    response = await init_wizard_page.handle_step(
+    async def _ok_check(*, force: bool = False):
+        return None
+
+    monkeypatch.setattr(init_wizard_page, "_check_configured_data_source", _ok_check)
+
+    await init_wizard_page.handle_step(
         FakeRequest(
             {
                 "_current_step": "5",
                 "nav": "next",
                 "epoch": "2024-01-01",
-                "data_source": "tushare",
+                "data_source": "auto",
                 "tushare_token": "   ",
-                "history_years": "3",
+                "history_years": "1",
             }
         ),
         6,
     )
 
-    html = str(response)
-
-    assert "必须填写 Tushare Token" in html
-    assert fake_wizard.updated_step is None
+    assert fake_wizard.data_calls[-1]["data_source"] == "baostock"
+    assert fake_wizard.data_calls[-1]["tushare_token"] == ""
+    assert fake_wizard.updated_step == 6
 
 
 @pytest.mark.asyncio
@@ -496,12 +501,14 @@ async def test_handle_download_clears_stale_header_error_before_retry(monkeypatc
     fake_wizard.state.history_start_date = datetime.date(2021, 1, 1)
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
 
-    def fake_create_task(coro):
-        coro.close()
-        return None
+    # This view test doesn't run a worker. Stub the scheduling boundary rather
+    # than closing a coroutine after the real scheduler has claimed its slot.
+    def start_download(*_args):
+        wizard_sync.reset_core_sync_status()
+        return True
 
     init_wizard_page._set_download_error("下载失败：old error")
-    monkeypatch.setattr(init_wizard_page.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(init_wizard_page, "start_wizard_sync", start_download)
 
     response = await init_wizard_page.handle_download(
         FakeRequest(
@@ -579,11 +586,9 @@ async def test_run_data_sync_uses_complete_durable_pipeline(monkeypatch):
     # separate task (FR-5208/AC-5218).
     assert params.include_minute is False
     assert params.index_codes == wizard_sync.MAJOR_INDICES
-    # Core pipeline plus the optional minute job, both on the same stub task.
-    assert [call.args[0] for call in pipeline.run.call_args_list] == [
-        "wizard-test",
-        "wizard-test",
-    ]
+    # The wizard runs only the core pipeline. Minute bars start after the
+    # completion handoff as a detached background task.
+    assert [call.args[0] for call in pipeline.run.call_args_list] == ["wizard-test"]
     assert wizard_state._sync_status["current_task"] == "wizard-test"
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
@@ -603,35 +608,44 @@ async def test_run_data_sync_skips_minutes_when_the_wizard_chose_none(monkeypatc
 
 @pytest.mark.asyncio
 async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypatch):
-    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
-
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.minute30_mode = "example_pool"
+    backgrounds: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kw: backgrounds.append(kw) or True,
+    )
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert len(pipeline.create_task.call_args_list) == 1
+    core = pipeline.create_task.call_args_list[0].args[0]
     assert core.include_minute is False
-    assert minute.include_minute is True
-    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
+    assert backgrounds == [
+        {
+            "mode": "all_shsz",
+            "origin": "minute30_one_off",
+            "start": datetime.date(2024, 1, 1),
+            "end": datetime.date(2024, 12, 31),
+            "catch_up_after": False,
+        }
+    ]
     # Core initialization is reported complete regardless of the optional job.
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
+    assert wizard_state._sync_status["is_running"] is False
 
 
 @pytest.mark.asyncio
 async def test_run_data_sync_clamps_minute30_window_to_one_year(monkeypatch):
-    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
-
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.history_start_date = datetime.date(2022, 1, 1)
     fake_wizard.state.minute30_mode = "example_pool"
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert len(pipeline.create_task.call_args_list) == 1
+    core = pipeline.create_task.call_args_list[0].args[0]
     assert core.start_date == datetime.date(2022, 1, 1)
     assert core.end_date == datetime.date(2024, 12, 31)
-    assert minute.include_minute is True
-    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
-    assert minute.start_date == datetime.date(2023, 12, 31)
-    assert minute.end_date == datetime.date(2024, 12, 31)
+    assert wizard_state._sync_status["minute30_running"] is False
 
 
 @pytest.mark.asyncio
@@ -648,7 +662,232 @@ async def test_a_failing_minute_download_does_not_undo_core_initialization(monke
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
-    assert wizard_state._sync_status["minute30_error"]
+    assert wizard_state._sync_status["minute30_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_deferred_catch_up_waits_for_background_all_shsz(monkeypatch):
+    """A recent-window wizard defers catch-up until the detached background ends."""
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.epoch = datetime.date(2023, 1, 1)
+    fake_wizard.state.history_start_date = datetime.date(2024, 1, 1)
+    fake_wizard.state.minute30_mode = "example_pool"
+    observed: list[tuple[bool, bool, int]] = []
+    backgrounds: list[dict[str, object]] = []
+
+    async def _complete(app, *, catch_up=False):
+        observed.append(
+            (
+                bool(catch_up),
+                bool(wizard_state._sync_status.get("minute30_running")),
+                pipeline.create_task.call_count,
+            )
+        )
+
+    def _start_background(**kw):
+        backgrounds.append(kw)
+        return True
+
+    monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert observed == [(False, False, 1)]
+    assert backgrounds and backgrounds[0]["catch_up_after"] is True
+    assert wizard_state._sync_status["completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_start_minute30_background_sync_is_detached_and_triggers_deferred_catch_up(
+    monkeypatch,
+):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    catchups: list[int] = []
+    seen: dict[str, object] = {}
+
+    async def _fake_run(state, start, end, request, observe_timeout=None, owner_id=None, origin=""):
+        seen.update(start=start, end=end, origin=origin, observe_timeout=observe_timeout)
+        started.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(wizard_sync, "_run_minute30_sync", _fake_run)
+    monkeypatch.setattr(wizard_sync, "_schedule_maintenance_catch_up", lambda: catchups.append(1))
+    fake_state = SimpleNamespace(
+        app_home="/tmp/fake-home",
+        epoch=datetime.date(2023, 1, 1),
+        history_start_date=datetime.date(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        wizard_sync.init_wizard, "get_state", lambda force_refresh=False: fake_state
+    )
+    monkeypatch.setattr("quantide.data.init_data", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        wizard_sync.calendar, "last_trade_date", lambda: datetime.date(2024, 12, 31)
+    )
+    previous_owner = wizard_sync._minute30_owner_id
+    previous_status = dict(wizard_state._sync_status)
+    wizard_sync._minute30_owner_id = None
+    wizard_state._sync_status["minute30_running"] = False
+    try:
+        started_ok = wizard_sync.start_minute30_background_sync(
+            "all_shsz",
+            "minute30_one_off",
+            start=datetime.date(2024, 2, 1),
+            end=datetime.date(2024, 12, 31),
+            catch_up_after=True,
+        )
+        assert started_ok is True
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        assert seen["start"] == datetime.date(2024, 2, 1)
+        assert seen["end"] == datetime.date(2024, 12, 31)
+        assert seen["origin"] == "minute30_one_off"
+        assert seen["observe_timeout"] is None
+        assert catchups == []
+        release.set()
+        for _ in range(100):
+            if catchups:
+                break
+            await asyncio.sleep(0.01)
+        assert catchups == [1]
+    finally:
+        release.set()
+        await wizard_sync.stop_wizard_sync()
+        wizard_sync._minute30_owner_id = previous_owner
+        wizard_state._sync_status.clear()
+        wizard_state._sync_status.update(previous_status)
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_enables_catch_up_when_wizard_started_after_epoch(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
+    fake_wizard.state.history_start_date = datetime.date(2024, 6, 1)
+    fake_wizard.state.minute30_mode = "none"
+    observed: list[bool] = []
+    monkeypatch.setattr(
+        "quantide.web.pages.wizard_runtime.bootstrap_runtime_for_initialized_app",
+        lambda target, *, catch_up=True: observed.append(catch_up) or True,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert observed == [True]
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_skips_catch_up_when_wizard_covers_epoch(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
+    fake_wizard.state.history_start_date = datetime.date(2023, 1, 1)
+    fake_wizard.state.minute30_mode = "none"
+    observed: list[bool] = []
+    monkeypatch.setattr(
+        "quantide.web.pages.wizard_runtime.bootstrap_runtime_for_initialized_app",
+        lambda target, *, catch_up=True: observed.append(catch_up) or True,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert observed == [False]
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_example_pool_success_starts_background_all_shsz(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+    backgrounds: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kw: backgrounds.append(kw) or True,
+    )
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
+
+    assert len(backgrounds) == 1
+    assert backgrounds[0]["mode"] == "all_shsz"
+    assert backgrounds[0]["origin"] == MINUTE30_ORIGIN
+    assert wizard_state._sync_status["completed"] is True
+    assert wizard_state._sync_status["is_running"] is False
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_all_shsz_is_detached_after_init_completes(monkeypatch):
+    from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
+
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "all_shsz"
+    events: list[tuple[str, object]] = []
+
+    async def _complete(app, *, catch_up=False):
+        events.append(("complete", bool(catch_up)))
+
+    def _start_background(**kw):
+        events.append(("start", kw))
+        return True
+
+    monkeypatch.setattr(wizard_sync, "_complete_first_install", _complete)
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", _start_background)
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert pipeline.create_task.call_count == 1
+    assert events[0] == ("complete", False)
+    assert events[1][0] == "start"
+    start_kw = events[1][1]
+    assert isinstance(start_kw, dict)
+    assert start_kw["mode"] == "all_shsz"
+    assert start_kw["origin"] == MINUTE30_ORIGIN
+    assert wizard_state._sync_status["completed"] is True
+    assert wizard_state._sync_status["is_running"] is False
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_none_choice_never_chains_all_shsz(monkeypatch):
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "none"
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    assert pipeline.create_task.call_count == 1
+    assert all(not call.args[0].minute_assets for call in pipeline.create_task.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_failed_example_pool_does_not_chain_all_shsz(monkeypatch):
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+    backgrounds: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kw: backgrounds.append(kw) or True,
+    )
+
+    def _create(params):
+        if params.include_minute and params.minute_assets:
+            raise RuntimeError("minute source unavailable")
+        return SimpleNamespace(task_id="wizard-test")
+
+    pipeline.create_task.side_effect = _create
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    # The core task succeeds independently. The minute task is detached and
+    # therefore cannot roll back core initialization.
+    assert pipeline.create_task.call_count == 1
+    assert len(backgrounds) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_example_pool_job_does_not_chain_all_shsz(monkeypatch):
+    async def _cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(wizard_sync, "wait_for_sync", _cancelled)
+    owner = "cancel-owner"
+    previous_owner = wizard_sync._minute30_owner_id
+    wizard_sync._minute30_owner_id = owner
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await wizard_sync._drive_minute30_job("task-1", owner)
+    finally:
+        wizard_sync._minute30_owner_id = previous_owner
 
 
 @pytest.mark.asyncio
@@ -679,45 +918,47 @@ def _mock_wizard_pipeline(monkeypatch, error=""):
         error=error, message="完成", progress=100, status="failed" if error else "done"
     )
     monkeypatch.setattr(wizard_sync, "data_sync_service", pipeline)
+    # A successful example_pool run chains the all-market background sync; keep
+    # tests from spawning a real background task unless they assert on it.
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", lambda **kw: False)
     return fake_wizard, pipeline
 
 
-def test_step5_data_source_is_one_plain_mutually_exclusive_select():
+def test_step5_uses_optional_tushare_without_redundant_source_select():
     html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
 
     assert html.count('name="data_source"') == 1
     assert "<uk-select" not in html
     assert 'value="demo_bundle"' not in html
-    assert 'value="tushare"' in html
-    assert 'value="baostock"' in html
+    assert 'value="auto"' in html
     assert "内置离线体验数据包" not in html
+    assert "https://tushare.pro" in html
+    assert "数据源差异" in html
 
 
-def test_step5_tushare_shows_token_and_download_range_only():
+def test_step5_tushare_shows_optional_token_and_download_range():
     html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
 
     assert "Tushare 访问密钥" in html
-    assert "（选择 BaoStock 时可留空）" not in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert "下一步只检查所选历史窗口的接口权限" in html
-    assert "选择 BaoStock 时可留空" not in html
+    assert "数据源差异" in html
+    assert "高级设置" in html
 
 
-def test_step5_baostock_hides_token_but_keeps_download_range():
-    html = str(init_wizard_page.Step5_DataSetup({"data_source": "baostock"}))
+def test_step5_blank_token_keeps_optional_tushare_and_baostock_hint():
+    html = str(init_wizard_page.Step5_DataSetup({"data_source": "baostock", "tushare_token": ""}))
 
-    assert "Tushare 访问密钥" not in html
+    assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert "免积分、无需 Token" in html
-    assert "30 分钟历史由 BaoStock 提供" in html
+    assert "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。" in html
 
 
-def test_step5_defaults_to_tushare_and_shows_token_date_range_and_probe():
+def test_step5_defaults_to_one_year_and_shows_token_date_range_and_probe():
     html = str(init_wizard_page.Step5_DataSetup({}))
 
-    assert '<option value="tushare" selected>' in html
+    assert 'value="1"' in html
     assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长" in html
@@ -725,22 +966,23 @@ def test_step5_defaults_to_tushare_and_shows_token_date_range_and_probe():
     assert "内置体验包" not in html
 
 
-def test_step5_heading_does_not_call_sources_exclusive():
+def test_step5_heading_explains_optional_tushare_and_download_scope():
     description = wizard_layout._get_step_meta(5)["description"]
 
     assert "互斥" not in description
-    assert description == "选择历史数据源并配置所需范围：Tushare 或 BaoStock。"
+    assert "Tushare Pro" in description
+    assert "BaoStock" in description
 
 
 @pytest.mark.asyncio
-async def test_update_data_source_route_switches_fields_and_button_label():
+async def test_update_data_source_route_keeps_check_button_label():
     response = await init_wizard_page.handle_update_data_source(
-        FakeRequest({"data_source": "baostock"})
+        FakeRequest({"data_source": "baostock", "tushare_token": ""})
     )
     html = str(response)
 
-    assert "Tushare 访问密钥" not in html
-    assert "免积分、无需 Token" in html
+    assert "Tushare 访问密钥" in html
+    assert "数据源差异" in html
     assert "检测并继续" in html
     assert "启用体验包并继续" not in html
 
@@ -920,3 +1162,37 @@ def test_history_confirmation_omits_realtime_checks_when_tencent_is_selected(mon
     assert "实时分钟接口权限" not in html
     assert "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in html
     assert "30 分钟历史数据" not in html
+
+
+@pytest.mark.asyncio
+async def test_qmt_reload_resumes_active_sync_without_resetting_realtime(monkeypatch):
+    from fasthtml.common import to_xml
+
+    fake = FakeInitWizard()
+    fake.state.init_step = 7
+    for mod in (init_wizard_page, wizard_layout):
+        monkeypatch.setattr(mod, "init_wizard", fake)
+    monkeypatch.setattr(init_wizard_page, "configure_trial", lambda *_: pytest.fail("lost trial"))
+    monkeypatch.setattr(
+        init_wizard_page, "configure_realtime_source", lambda *_: pytest.fail("lost source")
+    )
+    monkeypatch.setitem(wizard_state._sync_status, "is_running", True)
+    page = to_xml(await init_wizard_page.get(FakePageRequest()))
+    assert 'id="sync-progress-bar"' in page
+    assert 'id="wizard-main-container"' in page
+    assert fake.state.init_step == 7 and not fake.initialization_starts
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_qmt_health_changes_only_when_runtime_starts(monkeypatch, ok):
+    from quantide.service.health import HealthSnapshot
+    from quantide.web.pages.wizard_runtime import bootstrap_runtime_for_initialized_app
+
+    initial = HealthSnapshot({}, "CURRENT", (), True, True, True, False)
+    root = SimpleNamespace(state=SimpleNamespace(health=initial, runtime=object()))
+    child = SimpleNamespace(state=SimpleNamespace(root_app=root))
+    monkeypatch.setattr("quantide.service.lifecycle.start_runtime_services", lambda *a, **kw: ok)
+    assert bootstrap_runtime_for_initialized_app(child) is ok
+    assert root.state.health.business_ready is ok
+    assert initial.business_ready is False
+    assert root.state.health.readiness

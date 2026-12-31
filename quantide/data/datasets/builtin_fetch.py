@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -22,6 +22,9 @@ from quantide.data.datasets.errors import (
     SchemaMismatchError,
 )
 from quantide.data.datasets.ports import DatasetRequest
+
+if TYPE_CHECKING:
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
 
 _PERMISSION_MARKERS = ("没有接口", "权限", "积分", "not authorized", "permission")
 _CREDENTIAL_MARKERS = ("token", "密钥", "无效", "invalid")
@@ -50,27 +53,47 @@ def _pro() -> Any:
     token = str(get_tushare_token() or "").strip()
     if not token:
         raise InvalidCredentialError("未配置 Tushare token")
-    ts.set_token(token)
-    return ts.pro_api()
+    return ts.pro_api(token=token)
 
 
 def _per_asset(assets: tuple[str, ...], call: Callable[[str], Any]) -> pl.DataFrame:
     """Call a per-asset vendor endpoint and stack the frames."""
-    frames = [_guard(partial(call, asset)) for asset in assets]
+    frames = []
+    for asset in assets:
+        frame = _guard(partial(call, asset))
+        if not frame.is_empty():
+            frames.append(frame)
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
-def _require_assets(request: DatasetRequest, dataset: str) -> tuple[str, ...]:
-    assets = tuple(request.assets or ())
-    if not assets:
-        raise SchemaMismatchError(f"{dataset} 需要显式 assets，避免全市场抓取")
-    return assets
+def _per_trade_date(
+    start: str,
+    end: str,
+    call: Callable[[str], Any],
+) -> pl.DataFrame:
+    """Call a full-market endpoint one bounded calendar day at a time."""
+    frames = []
+    current = dt.date.fromisoformat(start)
+    last = dt.date.fromisoformat(end)
+    while current <= last:
+        frame = _guard(partial(call, current.strftime("%Y%m%d")))
+        if not frame.is_empty():
+            frames.append(frame)
+        current += dt.timedelta(days=1)
+    return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
 def _range(request: DatasetRequest) -> tuple[str, str]:
     start = (request.start or "1990-12-19").replace("-", "")
     end = (request.end or dt.date.today().isoformat()).replace("-", "")
     return start, end
+
+
+def _bounded_range(request: DatasetRequest, dataset: str) -> tuple[str, str]:
+    """Require explicit bounds before issuing a full-market historical read."""
+    if not request.start or not request.end:
+        raise SchemaMismatchError(f"{dataset} 全市场读取需要明确 start 和 end")
+    return _range(request)
 
 
 def _guard(call: Callable[[], Any]) -> pl.DataFrame:
@@ -124,8 +147,15 @@ def fetch_tushare_security_list(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_bars(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``daily`` bars for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "bars:1d")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.daily(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "bars:1d")
     return _per_asset(
         assets, lambda asset: pro.daily(ts_code=asset, start_date=start, end_date=end)
     )
@@ -140,8 +170,15 @@ def fetch_tushare_st(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_limit(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``stk_limit`` for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "limit_price")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.stk_limit(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "limit_price")
     return _per_asset(
         assets, lambda asset: pro.stk_limit(ts_code=asset, start_date=start, end_date=end)
     )
@@ -150,8 +187,15 @@ def fetch_tushare_limit(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_adjust(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``adj_factor`` for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "adj_factor")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.adj_factor(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "adj_factor")
     return _per_asset(
         assets, lambda asset: pro.adj_factor(ts_code=asset, start_date=start, end_date=end)
     )
@@ -170,32 +214,31 @@ def _dates(request: DatasetRequest) -> list[str]:
     return days
 
 
-def fetch_baostock_minute(request: DatasetRequest, *, asset: str) -> pl.DataFrame:
-    """Fetch 30-minute bars from BaoStock for one asset."""
-    import baostock as bs
+def fetch_baostock_minute(
+    request: DatasetRequest, *, asset: str, fetcher: BaostockMinuteFetcher | None = None
+) -> pl.DataFrame:
+    """Use the same socket, pacing and quota as background downloads."""
+    from quantide.core.market_time import market_today
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher, BaostockThrottledError
+    from quantide.data.fetchers.budget import DataSourceErrorKind
 
-    from quantide.data.datasets.builtin import bao_stock_code
-
-    login = bs.login()
-    if login.error_code != "0":
-        raise classify_vendor_error(Exception(login.error_msg))
-    rows: list[list[str]] = []
-    fields = "date,time,open,high,low,close,volume,amount"
+    source = fetcher or BaostockMinuteFetcher()
     try:
-        result = bs.query_history_k_data_plus(
-            bao_stock_code(asset),
-            fields,
-            start_date=request.start or "2020-01-02",
-            end_date=request.end or dt.date.today().isoformat(),
-            frequency="30",
-            adjustflag="3",
+        rows = source.fetch_minute_bars(
+            asset,
+            dt.date.fromisoformat(request.start or "2020-01-02"),
+            dt.date.fromisoformat(request.end) if request.end else market_today(),
         )
-        if result.error_code != "0":
-            raise classify_vendor_error(Exception(result.error_msg))
-        while result.next():
-            rows.append(result.get_row_data())
-    finally:
-        bs.logout()
-    if not rows:
+    except BaostockThrottledError as exc:
+        exception = {
+            DataSourceErrorKind.RATE_LIMITED: RateLimitedError,
+            DataSourceErrorKind.TRANSIENT: NetworkError,
+            DataSourceErrorKind.AUTH_ERROR: InvalidCredentialError,
+            DataSourceErrorKind.PERMISSION_DENIED: NoPermissionError,
+        }.get(exc.kind, SchemaMismatchError)
+        raise exception(str(exc)) from exc
+    if rows.empty:
         raise EmptyResponseError("BaoStock 未返回 30 分钟数据")
-    return pl.DataFrame(rows, schema=fields.split(","), orient="row")
+    return pl.from_pandas(
+        rows[["date", "time", "open", "high", "low", "close", "volume", "amount"]]
+    )

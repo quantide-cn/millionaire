@@ -13,7 +13,7 @@ import pytest
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.samples import read_sample
 from quantide.data.datasets.wind_tunnel import Status
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 _CONSISTENCY_HINT = "影响 30m 标签（AC-5305/5307）"
 
@@ -161,34 +161,45 @@ def _setup_second_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> t
     )
     write_dataset_parquet(directory, "bars:1d", daily_all)
     write_dataset_parquet(directory, "bars:30m", minute_all)
-    (directory / "dual_bars.py").write_text(_dual_provider_source("dual_bars"), encoding="utf-8")
+    (directory / "dual_bars.py").write_text(
+        adapt_provider_source(_dual_provider_source("dual_bars"), directory),
+        encoding="utf-8",
+    )
     return directory, previous
 
 
-def test_real_sample_v2_warns_only_on_000040_suspension_mismatch() -> None:
+def test_explicit_suspension_mismatch_warns_and_real_sample_is_clean() -> None:
     from quantide.data.datasets.consistency import check_minute_daily_consistency
 
-    daily = read_sample("bars:1d")
-    minute = read_sample("bars:30m")
+    daily = _make_daily(day=dt.date(2024, 7, 10), price_status="ok")
+    minute = _make_minute30(
+        day=dt.date(2024, 7, 10),
+        opens=[None] * 8,
+        highs=[None] * 8,
+        lows=[None] * 8,
+        closes=[None] * 8,
+        volumes=[0.0] * 8,
+        amounts=[0.0] * 8,
+        price_status="suspended",
+    )
     report = check_minute_daily_consistency(daily, minute)
 
     assert report.status == "WARN"
-    assert report.comparable_days == 37
+    assert report.comparable_days == 1
     assert report.field_mismatch_days["suspension"] == 1
     assert sum(v for k, v in report.field_mismatch_days.items() if k != "suspension") == 0
     assert len(report.first_differences) == 1
     first = report.first_differences[0]
-    assert first.asset == "000040.SZ"
+    assert first.asset == "000001.SZ"
     assert first.date == "2024-07-10"
     assert first.field == "suspension"
     assert report.rule_summary
 
-    clean_daily = daily.filter(
-        ~((pl.col("asset") == "000040.SZ") & (pl.col("date") == dt.date(2024, 7, 10)))
+    clean_report = check_minute_daily_consistency(
+        read_sample("bars:1d"), read_sample("bars:30m")
     )
-    clean_report = check_minute_daily_consistency(clean_daily, minute)
     assert clean_report.status == "OK"
-    assert clean_report.comparable_days == 36
+    assert clean_report.comparable_days > 0
     assert clean_report.first_differences == ()
 
 
@@ -272,7 +283,10 @@ def test_wind_tunnel_runs_l3_minute_daily_consistency_as_non_blocking_warn(
         monkeypatch.setenv("QUANTIDE_DATA_HOME", str(tmp_path / "market"))
         write_dataset_parquet(directory, "bars:1d", read_sample("bars:1d"))
         write_dataset_parquet(directory, "bars:30m", read_sample("bars:30m"))
-        (directory / "dual_bars.py").write_text(_dual_provider_source("dual_bars"), encoding="utf-8")
+        (directory / "dual_bars.py").write_text(
+            adapt_provider_source(_dual_provider_source("dual_bars"), directory),
+            encoding="utf-8",
+        )
 
         outcome = check_provider("dual_bars", directory=directory)
     finally:
@@ -287,12 +301,14 @@ def test_wind_tunnel_runs_l3_minute_daily_consistency_as_non_blocking_warn(
     assert consistency_checks[0].required is False
     assert consistency_checks[0].status is Status.PASS
 
-    warn_check = evaluate_minute_daily_check(read_sample("bars:1d"), read_sample("bars:30m"))
+    warn_check = evaluate_minute_daily_check(
+        _make_daily(high_p=10.5), _make_minute30(highs=[12.0] * 8)
+    )
     assert warn_check.check_id == "L3.minute_daily_consistency"
     assert warn_check.layer == "L3"
     assert warn_check.required is False
     assert warn_check.status is Status.WARN
-    assert warn_check.details["field_mismatch_days"]["suspension"] == 1
+    assert warn_check.details["field_mismatch_days"]["high"] == 1
     assert compose_verdict([*outcome.report.checks, warn_check]) is Status.PASS
 
 
@@ -399,7 +415,7 @@ def test_ai_enable_provider_tool_returns_consistency_report(
     directory, previous = _setup_second_provider(tmp_path, monkeypatch)
     try:
         register_provider("dual_bars", directory=directory)
-        assert "enable_provider" in ai_provider_tools.TOOL_HANDLERS
+        assert "enable_provider" not in ai_provider_tools.TOOL_HANDLERS
         result = ai_provider_tools.execute_tool(
             "enable_provider",
             {
@@ -409,9 +425,15 @@ def test_ai_enable_provider_tool_returns_consistency_report(
                 "interval": "30m",
             },
         )
-        assert result["ok"] is True
-        assert result["key"] == "bars:30m|SH|30m"
-        assert result["consistency"]["status"] == "WARN"
+        assert result["ok"] is False
+        assert result["code"] == "unknown_tool"
+        from quantide.service.provider_service import enable_with_consistency
+
+        key, consistency = enable_with_consistency(
+            "dual_bars", dataset="bars:30m", market="SH", interval="30m", directory=directory
+        )
+        assert key == "bars:30m|SH|30m"
+        assert consistency["status"] == "WARN"
     finally:
         set_app_config_dir_override(previous)
 

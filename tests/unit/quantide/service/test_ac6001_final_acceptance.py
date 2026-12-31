@@ -160,7 +160,10 @@ class _InverseLimitDistanceModel:
         self.feature_ids = feature_ids
         self.bindings = bindings
 
-    def fit(self, panel: pl.DataFrame, label_col: str = "label") -> _InverseLimitDistanceModel:
+    def fit(
+        self, panel: pl.DataFrame, label_col: str = "label", *, embargo_bars: int
+    ) -> _InverseLimitDistanceModel:
+        assert embargo_bars == 1
         del panel, label_col
         return self
 
@@ -215,40 +218,21 @@ def _seed_forming_aggregator() -> MinuteBarAggregator:
 def _record_pass(
     config: dict[str, Any], principal: float = 1_000_000.0
 ) -> tuple[str, dict[str, Any]]:
+    """Return the structural qualification identity (no exact-run S1–S5 required).
+
+    ``LightGBM30mStrategy`` is a release-qualified built-in, so its deploy/restart
+    gate uses the structural identity, not a per-run PASS report.
+    """
     effective = canonical_backtest_config(LightGBM30mStrategy, dict(config), initial_cash=principal)
-    frames = SimpleNamespace(
-        snapshot=SimpleNamespace(
-            window_start=DAY,
-            end=DAY2,
-            digest="local-30m:ac6001-final",
-        )
-    )
-    cutoffs = (dt.datetime(2024, 1, 2, 10, 30),)
-    scope = scope_for_local(LightGBM30mStrategy, effective, frames, preset_id=None, cutoffs=cutoffs)
-    fingerprint = scope_fingerprint(declaration_for_config(LightGBM30mStrategy, effective), scope)
-    record_report(
-        StrategyWindTunnelReport(
-            run_id="wt-ac6001-final",
-            strategy_id="LightGBM30mStrategy",
-            preset_id=None,
-            start=DAY.isoformat(),
-            end=DAY2.isoformat(),
-            fingerprint=fingerprint,
-            status=Status.PASS,
-            checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
-            first_difference=None,
-            generated_at=dt.datetime(2026, 12, 4, tzinfo=dt.UTC).isoformat(),
-            data_hash="local-30m:ac6001-final",
-        )
-    )
+    from quantide.service.strategy_qualification import qualification_for
+
+    fingerprint = qualification_for(LightGBM30mStrategy, config=effective).fingerprint
     snapshot = {
         "fingerprint": fingerprint,
         "strategy_id": "LightGBM30mStrategy",
         "preset_id": None,
         "start": DAY.isoformat(),
         "end": DAY2.isoformat(),
-        "data_hash": "local-30m:ac6001-final",
-        "cutoffs": [cutoffs[0].isoformat()],
     }
     return fingerprint, snapshot
 
@@ -390,6 +374,8 @@ def test_real_shadow_entry_replays_the_final_close_once_without_touching_paper(
             strategy = session.strategy
             assert type(strategy) is LightGBM30mStrategy
             assert strategy.execution is runtime.execution_plan
+            # The other 18 admission-only placeholders have no historical feed.
+            runtime.symbols = [ASSET_A, ASSET_B]
             strategy.pool = (ASSET_A, ASSET_B)
             strategy._model = _InverseLimitDistanceModel()
             strategy._last_retrain_slot = SLOT_1500
@@ -487,6 +473,8 @@ def test_next_open_uses_the_closed_signal_and_waits_for_the_next_tradable_open(
             session = manager._prepare_session(runtime, "30m")
             strategy = session.strategy
             assert session.queued is True
+            # The other 18 admission-only placeholders have no historical feed.
+            runtime.symbols = [ASSET_A, ASSET_B]
             strategy.pool = (ASSET_A, ASSET_B)
             strategy._model = _InverseLimitDistanceModel()
             strategy._last_retrain_slot = SLOT_1500

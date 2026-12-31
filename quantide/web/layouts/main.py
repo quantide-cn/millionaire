@@ -15,7 +15,10 @@ from starlette.requests import Request
 
 from quantide.config.branding import get_branding
 from quantide.config.features import supports_live_trading
+from quantide.config.realtime_source import realtime_source
+from quantide.config.tencent_trial import trial_status
 from quantide.core.enums import BrokerKind
+from quantide.providers.extensions import quote_provider_enabled
 from quantide.service.init_wizard import init_wizard
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
@@ -63,7 +66,7 @@ HOME_MENU = [
 
 SYSTEM_MAINTENANCE_MENU = [
     {
-        "title": "数据维护",
+        "title": "数据查询",
         "icon": "database",
         "children": [
             {
@@ -117,12 +120,17 @@ SYSTEM_MAINTENANCE_MENU = [
                 ),
             },
             {
+                "title": "因子插件预算",
+                "url": "/system/factor-budget",
+                "icon_path": "M12 3l7 3v6c0 4.418-3.134 7.166-7 9-3.866-1.834-7-4.582-7-9V6l7-3z",
+            },
+            {
                 "title": "AI 助手",
                 "url": "/system/ai",
                 "icon_path": "M12 3l2.1 5.1L19 10l-4.9 1.9L12 17l-2.1-5.1L5 10l4.9-1.9z",
             },
             {
-                "title": "定时任务",
+                "title": "数据同步",
                 "url": "/system/jobs",
                 "icon_path": "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
             },
@@ -153,6 +161,16 @@ SYSTEM_MAINTENANCE_MENU = [
         "title": "运行保障",
         "icon": "shield",
         "children": [
+            {
+                "title": "日线完整性",
+                "url": "/data/market",
+                "icon_path": "M5 4h14v16H5zM8 12l3 3 5-6",
+            },
+            {
+                "title": "30 分钟线完整性",
+                "url": "/data/market/minute30",
+                "icon_path": "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l3 2",
+            },
             {
                 "title": "风险事件中心",
                 "url": "/system/risk-events",
@@ -287,25 +305,45 @@ SIDEBAR_MENUS: dict[str, list[dict[str, Any]]] = {
 STATIC_HEADER_ITEMS: list[dict[str, object]] = [
     {"title": "因子", "url": "/factors", "boost": True},
     {"title": "策略", "url": "/strategy", "boost": True},
+    # Full navigation loads the workshop's own Markdown and code rendering assets.
+    {"title": "AI工坊", "url": "/factors/studio/"},
     {"title": "系统维护", "url": "/system"},
     {"title": "实盘", "url": "/trade/live/"},
 ]
 
 
-def _build_paper_entry(req: object | None = None) -> dict[str, object]:
-    """根据仿真账户数量生成 sidebar 仿真入口的菜单项。
+def _paper_quotes_configured(source: str | None = None) -> bool:
+    """Read the effective source without loading a provider or starting a feed."""
+    try:
+        if source is None:
+            source = realtime_source()
+        if source == "none":
+            return False
+        if source == "tushare":
+            return True
+        if source == "workshop":
+            from quantide.providers.quote_plan import selected_feed
 
-    - 0 账户：`disabled`，文案 "未配置仿真账户"，`title` 提示
-    - 1 账户：单按钮，跳 `/trade/paper/?account_id=<id>`
-    - 2+ 账户：带 `children` 列表，浏览器原生 `<details>` 渲染下拉
-    """
-    sims: list[dict[str, Any]] = []
-    reg = None
-    if req is not None:
-        reg = getattr(req, "scope", {}).get("registry")
+            return selected_feed().plan["source"] != "tencent" or trial_status().enabled
+        if source == "extension":
+            return quote_provider_enabled()
+        return (not source and quote_provider_enabled()) or trial_status().enabled
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _build_paper_entry(req: object | None = None) -> dict[str, object]:
+    """Quotes enable the entry; the account count only determines its destination."""
+    entry: dict[str, object] = {"title": "仿真", "label_override": "交易(仿真)"}
+    if not _paper_quotes_configured():
+        return {
+            **entry,
+            "url": "",
+            "disabled": True,
+            "title_attr": "未配置实时数据源，无法运行仿真交易",
+        }
+    reg = getattr(req, "scope", {}).get("registry")
     if reg is None:
-        # BrokerRegistry 是单例；大多数页面 render() 不传 req，仍应读取
-        # bootstrap 时注册的账户，避免导航一直显示“未配置仿真账户”。
         reg = BrokerRegistry()
     try:
         sims = list(reg.list_by_kind(BrokerKind.SIMULATION) or [])
@@ -313,18 +351,11 @@ def _build_paper_entry(req: object | None = None) -> dict[str, object]:
         sims = []
 
     if not sims:
-        return {
-            "title": "仿真",
-            "url": "#",
-            "disabled": True,
-            "title_attr": "请先在 init wizard 中添加仿真账户",
-            "label_override": "未配置仿真账户",
-        }
-
+        return {**entry, "url": "/trade/paper/"}
     if len(sims) == 1:
         only = sims[0]
         return {
-            "title": "仿真",
+            **entry,
             "url": f"/trade/paper/?account_id={only.get('id', '')}",
         }
 
@@ -335,11 +366,7 @@ def _build_paper_entry(req: object | None = None) -> dict[str, object]:
         }
         for s in sims
     ]
-    return {
-        "title": "仿真",
-        "url": "#",
-        "children": children,
-    }
+    return {**entry, "url": "#", "children": children}
 
 
 def build_header_menu(trade_enabled: bool, req: object | None = None) -> list[dict[str, object]]:
@@ -402,6 +429,7 @@ class MainLayout(BaseLayout):
         self.header_active = ""
         self.header_menu = _without_live_items(copy.deepcopy(HEADER_MENU))
         self.sidebar_menu: list[dict[str, Any]] | None = None
+        self.sidebar_content: Any = None
         self.sidebar_search: str | None = None
         self._sidebar_active_url: str = "/"
         self._main_block_override: Any = None
@@ -430,6 +458,8 @@ class MainLayout(BaseLayout):
         url = str(self._sidebar_active_url or "").strip()
         title = str(self.title or "")
 
+        if url.startswith("/factors/studio"):
+            return "AI工坊"
         if url.startswith("/factors"):
             return "因子"
         if url.startswith("/data") or url.startswith("/system"):
@@ -562,6 +592,7 @@ class MainLayout(BaseLayout):
             enable_fragment_navigation=fragment_navigation_enabled,
             hx_swap_oob=hx_swap_oob,
             search_placeholder=self.sidebar_search,
+            content=self.sidebar_content,
         )
 
     def _build_header(self, req: Request | None, *, hx_swap_oob: bool = False) -> Any:
@@ -610,6 +641,9 @@ class MainLayout(BaseLayout):
                     ),
                     self._build_main_container(),
                     cls=f"flex {self.content_max_width} mx-auto w-full flex-1",
+                    data_trade_layout=(
+                        "true" if self._sidebar_active_url.startswith("/trade") else None
+                    ),
                 ),
                 cls="flex flex-col min-h-screen",
             ),

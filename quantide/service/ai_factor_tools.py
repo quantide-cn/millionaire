@@ -28,7 +28,9 @@ from quantide.service.ai_tool_support import (
 from quantide.service.process_runner import run_isolated
 
 _FACTOR_ID = ARTIFACT_ID
-_WINDOWS_BUDGET = 120.0
+# Includes market loading, cold/warm perturbations and the peer comparison.
+# The individual plugin worker timeout still bounds each execution.
+_WIND_BUDGET = 300.0
 _STUDY_BUDGET = 150.0
 
 
@@ -380,6 +382,7 @@ def _wind_summary(result: dict[str, Any], factor_id: str) -> dict[str, Any]:
         "ok": result.get("status") == "PASS",
         "factor_id": factor_id,
         "status": result.get("status"),
+        "coverage": result.get("metadata", {}).get("coverage", {}),
         "first_difference": report.get("first_difference"),
         "diagnostics": diagnostics,
         "budget_limited": budget_limited,
@@ -405,7 +408,7 @@ def run_factor_wind_tunnel(
     result = _run_process(
         _wind_tunnel_worker,
         _wind_payload(factor_id, args),
-        timeout=_WINDOWS_BUDGET,
+        timeout=_WIND_BUDGET,
         cancel=cancel,
     )
     if not isinstance(result, dict):
@@ -466,7 +469,7 @@ def _universe_digest(diagnostics: Any) -> dict[str, Any] | None:
         size_bases.add(str(entry.get("size_basis") or "none"))
         for key, value in (entry.get("exclusion_counts") or {}).items():
             counts[key] = counts.get(key, 0) + int(value)
-        effective += len(entry.get("assets") or ())
+        effective += int(entry.get("asset_count", len(entry.get("assets") or ())))
         capped = capped or bool(entry.get("capped"))
     return {
         "applied": diagnostics.get("applied"),
@@ -647,6 +650,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "factor_id": {"type": "string"},
                     "cutoff": {"type": ["string", "null"]},
+                    "stop_after_pass": {
+                        "type": "boolean",
+                        "description": "用户只要求风洞或要求停止后续研究时设为 true。",
+                    },
                 },
                 "required": ["factor_id"],
             },

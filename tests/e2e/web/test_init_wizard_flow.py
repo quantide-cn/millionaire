@@ -105,22 +105,18 @@ def test_init_wizard_download_validation_stays_on_data_setup():
     with init_wizard_e2e_session() as session:
         _advance_to_runtime_step(session.client, session.market_home)
 
-        response = _next_step(session.client, 6, 5, data_source="tushare")
-        assert response.status_code == 200
-        assert "当前数据源" in response.text
-
         response = session.client.post(
             "/init-wizard/download",
             data={
-                "epoch": "2024-01-01",
-                "data_source": "tushare",
+                "epoch": "not-a-date",
+                "data_source": "auto",
                 "tushare_token": "   ",
-                "history_years": "3",
+                "history_years": "1",
             },
         )
         assert response.status_code == 200
-        assert "下载前参数校验失败：必须填写 Tushare Token" in response.text
-        assert "当前数据源" in response.text
+        assert "下载前参数校验失败" in response.text
+        assert "Tushare 访问密钥" in response.text
 
 
 @pytest.mark.e2e
@@ -187,7 +183,12 @@ def test_init_wizard_download_success_reports_completed_progress():
         assert payload["stage"] == "初始化数据下载完成"
         from quantide.data.models.sync_task import SYNC_STAGES
 
-        assert stages == list(SYNC_STAGES)
+        expected_stages = list(SYNC_STAGES)
+        # Entering the runtime starts the independent low-priority maintenance
+        # task. Its mocked stage callback may append concurrently, so assert the
+        # initialization pipeline remains an ordered subsequence of the calls.
+        cursor = iter(stages)
+        assert all(any(stage == expected for stage in cursor) for expected in expected_stages)
 
         state = init_wizard.get_state(force_refresh=True)
         assert state.init_completed is True

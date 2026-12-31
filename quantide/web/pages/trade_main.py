@@ -23,6 +23,7 @@ from fasthtml.common import (
     Span,
     to_xml,
 )
+from fasthtml.common import Button as ActionButton
 from fasthtml.common import to_xml as _to_xml
 from loguru import logger
 from monsterui.all import *
@@ -30,7 +31,6 @@ from monsterui.all import (
     H2,
     H3,
     H4,
-    Button,
     Form,
     Input,
     UkIcon,
@@ -80,7 +80,11 @@ from quantide.web.components.trade_tables import (
     _normalize_positions_tab as _normalize_positions_tab,
 )
 from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.response import render_layout
+from quantide.web.pages.retest_notice import paper_retest_notices
+from quantide.web.pages.trade_pause_view import paper_pause_banner
 from quantide.web.semantic_styles import account_badge
+from quantide.web.services.paper_pause import paper_pause_info
 from quantide.web.services.trade_accounts import (
     LiveAccountUnavailable,
     account_details,
@@ -142,15 +146,28 @@ def _get_registry(req: Request) -> BrokerRegistry:
     return cast(BrokerRegistry, req.scope.get("registry"))
 
 
+def _account_pause(account: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Pause details for a simulation account; live accounts never carry them."""
+    if account.get("is_live") or is_live_kind(account.get("kind")):
+        return None
+    try:
+        return paper_pause_info(str(account.get("id") or ""))
+    except Exception as exc:
+        logger.warning("读取仿真暂停原因失败: {}", exc)
+        return None
+
+
 def _get_all_accounts(reg: BrokerRegistry) -> list[dict[str, Any]]:
-    """获取所有账号列表"""
+    """获取所有账号列表，并为仿真账户附带策略是否暂停的信息"""
     accounts = []
     kinds = [BrokerKind.SIMULATION]
     if supports_live_trading():
         kinds.insert(0, BrokerKind.QMT)
     for kind in kinds:
         for info in reg.list_by_kind(kind):
-            accounts.append(listed_account(kind, info))
+            account = listed_account(kind, info)
+            account["pause"] = _account_pause(account)
+            accounts.append(account)
     return accounts
 
 
@@ -188,31 +205,27 @@ def _trade_result_has_order(result: object) -> bool:
 
 
 def NoAccountView() -> Any:
-    """无账号视图"""
+    """零账户引导：选择策略并转入仿真。"""
     return Div(
         Div(
             UkIcon("alert-circle", size=48, cls="text-gray-400 mb-4"),
-            H2("暂无交易账号", cls="text-2xl font-bold text-gray-900 mb-4"),
-            P("您还没有配置任何交易账号。请先创建或配置账号。", cls="text-gray-600 mb-6"),
+            H2("暂无仿真账户", cls="text-2xl font-bold text-gray-900 mb-4"),
+            P(
+                "选择一条策略并转入仿真后，系统会自动创建仿真账户并在此展示持仓与委托。",
+                cls="text-gray-600 mb-6",
+            ),
             Div(
                 A(
-                    UkIcon("plus", size=16),
-                    " 创建仿真账号",
-                    href="/trade/simulation",
-                    cls="uk-button uk-button-primary mr-4",
-                    style="background-color: #d32f2f;",
+                    UkIcon("layers", size=16),
+                    " 选择策略转入仿真",
+                    href="/strategy/",
+                    cls="q-btn gap-2",
                 ),
-                A(
-                    UkIcon("settings", size=16),
-                    " 账号管理",
-                    href="/system/accounts",
-                    cls="uk-button uk-button-default",
-                ),
-                cls="flex justify-center gap-4",
+                cls="flex justify-center",
             ),
             cls="text-center py-16",
         ),
-        cls="max-w-2xl mx-auto bg-white rounded-xl shadow-sm border border-gray-100 p-8",
+        cls="card max-w-2xl mx-auto p-6",
     )
 
 
@@ -222,6 +235,12 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
     sim_accounts = [a for a in accounts if not a["is_live"]]
 
     def AccountCard(account: dict[str, Any]) -> Any:
+        paused = bool(account.get("pause"))
+        state_label = "已暂停" if paused else ("在线" if account["status"] else "离线")
+        online = bool(account["status"])
+        state_cls = (
+            "text-amber-600" if paused else ("text-green-600" if online else "text-gray-400")
+        )
         return Div(
             Div(
                 Div(
@@ -233,11 +252,8 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
                         ),
                     ),
                     Span(
-                        "在线" if account["status"] else "离线",
-                        cls=(
-                            "ml-2 text-xs "
-                            f"{('text-green-600' if account['status'] else 'text-gray-400')}"
-                        ),
+                        state_label,
+                        cls=f"ml-2 text-xs {state_cls}",
                     ),
                     cls="mb-2",
                 ),
@@ -248,20 +264,12 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
             Form(
                 Input(type="hidden", name="kind", value=account["kind"]),
                 Input(type="hidden", name="id", value=account["id"]),
-                Button(
-                    "设为活动账号",
-                    type="submit",
-                    cls="uk-button uk-button-primary w-full",
-                    style="background-color: #d32f2f;",
-                ),
+                ActionButton("设为活动账号", type="submit", cls="q-btn w-full"),
                 hx_post="/trade/set-active",
                 hx_target="body",
                 hx_swap="outerHTML",
             ),
-            cls=(
-                "bg-white rounded-xl shadow-sm border border-gray-100 p-6 "
-                "hover:shadow-md transition-shadow"
-            ),
+            cls="card p-6",
         )
 
     return Div(
@@ -299,7 +307,7 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
                     UkIcon("settings", size=16),
                     " 管理账号",
                     href="/system/accounts",
-                    cls="uk-button uk-button-default",
+                    cls="q-btn gap-2",
                 ),
                 cls="flex justify-center",
             ),
@@ -368,22 +376,17 @@ def _trade_account_content(
         ),
         Div(
             Div(
-                Span("★", cls="text-[#e41815] mr-1"),
-                Span(f"当前账号: {active_account['name']}", cls="font-medium"),
-                Span(f"({active_account['label']})", cls="ml-2 text-sm text-gray-500"),
-                A(
-                    "对照 →",
-                    href=f"/tracking/{portfolio_id}",
-                    cls="ml-3 text-xs font-medium text-[#e41815] hover:text-[#c91412]",
+                Span(
+                    f"当前账号: {active_account['name']}", cls="text-base font-semibold break-all"
                 ),
-                A(
-                    "影子信号 →",
-                    href=f"/tracking/{portfolio_id}#shadow-signals",
-                    cls="ml-3 text-xs font-medium text-[#e41815] hover:text-[#c91412]",
-                ),
-                cls="flex items-center mb-4 px-6",
+                Span(active_account["label"], cls="text-xs text-gray-500"),
+                cls="flex items-center gap-2 min-w-0",
             ),
+            A("影子运行对照", href=f"/tracking/{portfolio_id}", cls="q-btn q-btn--sm"),
+            cls="flex flex-wrap items-center justify-between gap-2 mb-4",
         ),
+        paper_pause_banner(active_account.get("pause")),
+        paper_retest_notices(portfolio_id) if kind == BrokerKind.SIMULATION.value else None,
         AssetInfoBar(**capital),
         LightningTradePanel(
             portfolio_id,
@@ -427,10 +430,12 @@ def trade_main_page(request: Request) -> Any:
             return Div(NoAccountView(), cls="p-6")
 
         layout.set_main_block(no_account_block)
-        return HTMLResponse(to_xml(layout.render()))
+        return render_layout(request, layout)
 
     # 获取活动账号
     active_account = _get_active_account(reg, session, request.query_params)
+    if active_account is not None:
+        active_account["pause"] = _account_pause(active_account)
 
     # 如果没有活动账号，显示选择页面
     if not active_account:
@@ -439,7 +444,7 @@ def trade_main_page(request: Request) -> Any:
             return SelectAccountView(accounts)
 
         layout.set_main_block(select_account_block)
-        return HTMLResponse(to_xml(layout.render()))
+        return render_layout(request, layout)
 
     portfolio_id, kind, capital, positions, orders = _trade_account_snapshot(reg, active_account)
     layout.set_main_block(
@@ -447,7 +452,7 @@ def trade_main_page(request: Request) -> Any:
             active_account, portfolio_id, kind, capital, positions, orders, active_tab
         )
     )
-    return HTMLResponse(to_xml(layout.render()))
+    return render_layout(request, layout)
 
 
 async def place_order_trade(req: Request) -> Any:
@@ -566,6 +571,25 @@ async def trade_live_quote(req: Request) -> Any:
     return JSONResponse(
         _build_live_quote_payload(asset) if asset else _build_live_quote_payload("")
     )
+
+
+async def restart_paused_runtime(req: Request) -> Any:
+    """Restart one paused paper runtime from the trade-page banner.
+
+    The restart re-runs the same implementation check as boot restoration, so a
+    built-in strategy succeeds while a changed user strategy stays paused and
+    shows the verification prompt again.
+    """
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    form = await req.form()
+    runtime_id = str(form.get("runtime_id") or "").strip()
+    if runtime_id:
+        try:
+            strategy_runtime_manager.start_strategy_runtime(runtime_id)
+        except Exception as exc:
+            logger.warning("交易页重新启动仿真失败 {}: {}", runtime_id, exc)
+    return RedirectResponse(url="/trade", status_code=303)
 
 
 async def set_active_account(req: Request, session: dict[str, Any] | None = None) -> Any:

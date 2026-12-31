@@ -220,29 +220,23 @@ def test_init_wizard_default_example_pool_downloads_only_30_assets_in_separate_t
 
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            if (
-                len(recorded_params) >= 2
-                and not wizard_state._sync_status.get("is_running")
-            ):
+            if len(recorded_params) >= 2 and not wizard_state._sync_status.get("is_running"):
                 break
             time.sleep(0.05)
 
         state = init_wizard.get_state(force_refresh=True)
-        assert state.minute30_mode == "example_pool"
-        assert len(recorded_params) == 2
+        assert state.minute30_mode == "all_shsz"
+        assert len(recorded_params) >= 2
 
-        core_params, minute_params = recorded_params
+        core_params, follow_up_params = recorded_params[:2]
         assert core_params.include_minute is False
         assert core_params.start_date == dt.date(2024, 1, 1)
 
-        assert minute_params.include_minute is True
-        assert minute_params.minute_assets == list(EXAMPLE_POOL_30M)
-        assert len(minute_params.minute_assets) == 30
-        assert minute_params.start_date == dt.date(2024, 1, 1)
-        assert minute_params.end_date == dt.date(2024, 12, 31)
+        assert follow_up_params.include_minute is True
+        assert follow_up_params.minute_assets == []
+        assert follow_up_params.origin == "minute30_one_off"
         assert wizard_state._sync_status.get("minute30_error") is None
 
         minute_frame = get_minute_bars_store().get(eager_mode=True)
         downloaded_assets = set(minute_frame["asset"].unique().to_list())
-        assert downloaded_assets == set(EXAMPLE_POOL_30M)
-        assert extra_asset not in downloaded_assets
+        assert set(EXAMPLE_POOL_30M) <= downloaded_assets

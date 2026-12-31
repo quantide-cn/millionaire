@@ -9,105 +9,15 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from typing import Any
 
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_db_path
 from quantide.service.sqlite_support import open_connection
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS strategy_tracking_daily (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    date TEXT NOT NULL,
-    source TEXT NOT NULL,
-    nav REAL NOT NULL DEFAULT 0,
-    cash REAL NOT NULL DEFAULT 0,
-    market_value REAL NOT NULL DEFAULT 0,
-    positions TEXT NOT NULL DEFAULT '[]',
-    trades TEXT NOT NULL DEFAULT '[]',
-    model_hash TEXT NOT NULL DEFAULT '',
-    bar_slot TEXT NOT NULL DEFAULT '',
-    bar_interval TEXT NOT NULL DEFAULT '1d',
-    created_at TEXT NOT NULL,
-    UNIQUE(runtime_id, date, source)
-);
-CREATE TABLE IF NOT EXISTS strategy_tracking_bars (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    bar_slot TEXT NOT NULL,
-    bar_interval TEXT NOT NULL DEFAULT '30m',
-    source TEXT NOT NULL,
-    nav REAL NOT NULL DEFAULT 0,
-    cash REAL NOT NULL DEFAULT 0,
-    market_value REAL NOT NULL DEFAULT 0,
-    positions TEXT NOT NULL DEFAULT '[]',
-    trades TEXT NOT NULL DEFAULT '[]',
-    model_hash TEXT NOT NULL DEFAULT '',
-    model_ref TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    UNIQUE(runtime_id, bar_slot, source)
-);
-CREATE TABLE IF NOT EXISTS strategy_shadow_state (
-    runtime_id TEXT PRIMARY KEY,
-    portfolio_id TEXT NOT NULL,
-    cash REAL NOT NULL,
-    positions TEXT NOT NULL,
-    last_bar_slot TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS strategy_tracking_runs (
-    runtime_id TEXT PRIMARY KEY,
-    portfolio_id TEXT NOT NULL,
-    backtest_id TEXT NOT NULL DEFAULT '',
-    start_date TEXT NOT NULL,
-    fill_timing TEXT NOT NULL DEFAULT 'auction_close',
-    dry_run_enabled INTEGER NOT NULL DEFAULT 1,
-    last_tracking_date TEXT NOT NULL DEFAULT '',
-    last_retrain_date TEXT NOT NULL DEFAULT '',
-    gap_dates TEXT NOT NULL DEFAULT '[]',
-    bar_interval TEXT NOT NULL DEFAULT '1d',
-    last_tracking_slot TEXT NOT NULL DEFAULT '',
-    last_signal_slot TEXT NOT NULL DEFAULT '',
-    gap_slots TEXT NOT NULL DEFAULT '[]',
-    shadow_start_slot TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS strategy_next_open_intents (
-    intent_id TEXT PRIMARY KEY,
-    intent_key TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    strategy_id TEXT NOT NULL DEFAULT '',
-    signal_date TEXT NOT NULL,
-    target_date TEXT NOT NULL,
-    signal_bar TEXT NOT NULL DEFAULT '',
-    target_bar TEXT NOT NULL DEFAULT '',
-    method TEXT NOT NULL,
-    args TEXT NOT NULL DEFAULT '[]',
-    kwargs TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',
-    error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    processed_at TEXT NOT NULL DEFAULT '',
-    UNIQUE(runtime_id, intent_key)
-);
-CREATE TABLE IF NOT EXISTS strategy_close_window_claims (
-    runtime_id TEXT NOT NULL,
-    trade_day TEXT NOT NULL,
-    slot TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'claimed',
-    order_attempted INTEGER NOT NULL DEFAULT 0,
-    detail TEXT NOT NULL DEFAULT '',
-    claimed_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (runtime_id, trade_day)
-);
-"""
-
+from quantide.service.tracking_bars import bar_fields
+from quantide.service.tracking_schema import SCHEMA
 
 CST = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
 
@@ -146,6 +56,17 @@ class TrackingStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_schema()
 
+    _transaction: sqlite3.Connection | None = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[TrackingStore]:
+        """Bind a private store view to one write transaction for multi-row commits."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            view = copy(self)
+            view._transaction = connection
+            yield view
+
     def rebind(self, path: str | Path) -> None:
         """Move the process-wide store after the app config override is set."""
         self.path = external_runtime_path(path)
@@ -155,26 +76,25 @@ class TrackingStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """Own both the transaction and connection; SQLite's context alone stays open."""
+        if self._transaction is not None:
+            yield self._transaction
+            return
         with open_connection(self.path) as connection:
             yield connection
 
     def ensure_schema(self) -> None:
         with self._connect() as connection:
             connection.executescript(SCHEMA)
-            columns = {
-                str(row[1])
-                for row in connection.execute(
-                    "PRAGMA table_info(strategy_next_open_intents)"
-                ).fetchall()
-            }
             # The tracking database predates intraday next-open intents.  Keep
             # existing 1d rows valid while adding the bar identity in place.
-            for column in ("signal_bar", "target_bar"):
-                if column not in columns:
-                    connection.execute(
-                        f"ALTER TABLE strategy_next_open_intents "
-                        f"ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
-                    )
+            self._ensure_columns(
+                connection,
+                "strategy_next_open_intents",
+                {
+                    "signal_bar": "TEXT NOT NULL DEFAULT ''",
+                    "target_bar": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_next_open_target_bar "
                 "ON strategy_next_open_intents(status, target_bar)"
@@ -183,6 +103,7 @@ class TrackingStore:
                 connection,
                 "strategy_tracking_daily",
                 {
+                    "raw_cash": "REAL",
                     "bar_slot": "TEXT NOT NULL DEFAULT ''",
                     "bar_interval": "TEXT NOT NULL DEFAULT '1d'",
                 },
@@ -201,7 +122,12 @@ class TrackingStore:
             self._ensure_columns(
                 connection,
                 "strategy_shadow_state",
-                {"last_bar_slot": "TEXT NOT NULL DEFAULT ''"},
+                {
+                    "last_bar_slot": "TEXT NOT NULL DEFAULT ''",
+                    "market_value": "REAL NOT NULL DEFAULT 0",
+                    "nav": "REAL NOT NULL DEFAULT 0",
+                    "last_quote_at": "TEXT NOT NULL DEFAULT ''",
+                },
             )
             self._ensure_columns(
                 connection,
@@ -254,7 +180,6 @@ class TrackingStore:
                 ON CONFLICT(runtime_id) DO UPDATE SET
                     portfolio_id=excluded.portfolio_id,
                     fill_timing=excluded.fill_timing,
-                    dry_run_enabled=excluded.dry_run_enabled,
                     bar_interval=excluded.bar_interval,
                     shadow_start_slot=CASE
                         WHEN strategy_tracking_runs.shadow_start_slot=''
@@ -373,6 +298,57 @@ class TrackingStore:
             result.append(data)
         return result
 
+    def save_open_basis(self, rid: str, day: datetime.date, state: dict[str, Any]) -> None:
+        """Keep the unadjusted pre-open portfolio until the daily replay commits."""
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO strategy_shadow_open_basis VALUES (?, ?, ?, ?)
+                   ON CONFLICT(runtime_id) DO UPDATE SET trade_date=excluded.trade_date,
+                   cash=excluded.cash, positions=excluded.positions
+                   WHERE trade_date < excluded.trade_date""",
+                (rid, day.isoformat(), state["cash"], _json(state["positions"])),
+            )
+
+    def open_basis(self, rid: str, day: datetime.date) -> dict[str, Any] | None:
+        """Load only the matching session, never yesterday's opening balance."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT cash, positions FROM strategy_shadow_open_basis "
+                "WHERE runtime_id=? AND trade_date=?",
+                (rid, day.isoformat()),
+            ).fetchone()
+        return {"cash": row[0], "positions": json.loads(row[1])} if row else None
+
+    def save_open_snapshot(self, rid: str, day: datetime.date, state: dict[str, Any]) -> None:
+        """Checkpoint actual shadow fills in the same transaction as their intents."""
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO strategy_shadow_open_snapshots(runtime_id, trade_date, state) "
+                "VALUES (?, ?, ?) ON CONFLICT(runtime_id, trade_date) "
+                "DO UPDATE SET state=excluded.state",
+                (rid, day.isoformat(), _json(state)),
+            )
+
+    def open_snapshot(self, rid: str, day: datetime.date) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT state FROM strategy_shadow_open_snapshots "
+                "WHERE runtime_id=? AND trade_date=?",
+                (rid, day.isoformat()),
+            ).fetchone()
+        return dict(json.loads(row[0])) if row else None
+
+    def processed_shadow_orders(self, rid: str, day: datetime.date) -> list[dict[str, Any]]:
+        """Read one session for replay, without reclaiming submitted intents."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM strategy_next_open_intents WHERE runtime_id=? "
+                "AND status='processed' AND target_date=? AND target_bar='' "
+                "ORDER BY created_at, rowid",
+                (f"{rid}:shadow", day.isoformat()),
+            ).fetchall()
+        return [self._intent_row(row) for row in rows]
+
     def save_shadow_state(
         self,
         runtime_id: str,
@@ -381,6 +357,9 @@ class TrackingStore:
         cash: float,
         positions: list[dict[str, Any]],
         last_bar_slot: str = "",
+        market_value: float | None = None,
+        nav: float | None = None,
+        last_quote_at: str = "",
     ) -> None:
         with self._connect() as connection:
             self._write_shadow_state(
@@ -390,6 +369,9 @@ class TrackingStore:
                 cash=cash,
                 positions=positions,
                 last_bar_slot=last_bar_slot,
+                market_value=market_value,
+                nav=nav,
+                last_quote_at=last_quote_at,
             )
 
     @staticmethod
@@ -401,17 +383,30 @@ class TrackingStore:
         cash: float,
         positions: list[dict[str, Any]],
         last_bar_slot: str,
+        market_value: float | None = None,
+        nav: float | None = None,
+        last_quote_at: str = "",
     ) -> None:
+        total_market_value = float(
+            market_value
+            if market_value is not None
+            else sum(float(item.get("mv") or 0) for item in positions)
+        )
+        total_nav = float(nav if nav is not None else float(cash) + total_market_value)
         connection.execute(
             """
             INSERT INTO strategy_shadow_state
-            (runtime_id, portfolio_id, cash, positions, last_bar_slot, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (runtime_id, portfolio_id, cash, positions, last_bar_slot,
+             market_value, nav, last_quote_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(runtime_id) DO UPDATE SET
                 portfolio_id=excluded.portfolio_id,
                 cash=excluded.cash,
                 positions=excluded.positions,
                 last_bar_slot=excluded.last_bar_slot,
+                market_value=excluded.market_value,
+                nav=excluded.nav,
+                last_quote_at=excluded.last_quote_at,
                 updated_at=excluded.updated_at
             """,
             (
@@ -420,6 +415,9 @@ class TrackingStore:
                 float(cash),
                 _json(positions),
                 last_bar_slot,
+                total_market_value,
+                total_nav,
+                last_quote_at,
                 datetime.datetime.now().isoformat(timespec="seconds"),
             ),
         )
@@ -436,6 +434,20 @@ class TrackingStore:
         data["positions"] = _load_json(data.get("positions"), [])
         return data
 
+    def update_shadow_quotes(
+        self,
+        runtime_id: str,
+        quotes: dict[str, Any],
+        *,
+        quote_at: datetime.datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        from quantide.service.tracking_quotes import update_shadow_quotes
+
+        if self._transaction is not None:
+            return update_shadow_quotes(self, runtime_id, quotes, quote_at=quote_at)
+        with self.transaction() as tx:
+            return update_shadow_quotes(tx, runtime_id, quotes, quote_at=quote_at)
+
     def save_daily(
         self,
         *,
@@ -450,6 +462,7 @@ class TrackingStore:
         trades: list[dict[str, Any]] | None = None,
         model_hash: str = "",
         bar_interval: str = "1d",
+        raw_cash: float | None = None,
     ) -> None:
         date_text = day.isoformat() if isinstance(day, datetime.date) else str(day)
         with self._connect() as connection:
@@ -457,11 +470,12 @@ class TrackingStore:
                 """
                 INSERT INTO strategy_tracking_daily
                 (runtime_id, portfolio_id, date, source, nav, cash, market_value,
-                 positions, trades, model_hash, bar_slot, bar_interval, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 positions, trades, model_hash, bar_slot, bar_interval, created_at, raw_cash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(runtime_id, date, source) DO UPDATE SET
                     nav=excluded.nav,
                     cash=excluded.cash,
+                    raw_cash=excluded.raw_cash,
                     market_value=excluded.market_value,
                     positions=excluded.positions,
                     trades=excluded.trades,
@@ -484,6 +498,7 @@ class TrackingStore:
                     date_text,
                     bar_interval,
                     datetime.datetime.now().isoformat(timespec="seconds"),
+                    raw_cash,
                 ),
             )
 
@@ -510,7 +525,8 @@ class TrackingStore:
         params.append(limit)
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM strategy_tracking_daily {where} ORDER BY date ASC LIMIT ?",
+                f"SELECT * FROM (SELECT * FROM strategy_tracking_daily {where} "
+                "ORDER BY date DESC, source DESC LIMIT ?) ORDER BY date, source",
                 params,
             ).fetchall()
         result = []
@@ -681,10 +697,15 @@ class TrackingStore:
         bars: list[dict[str, Any]],
         shadow_state: dict[str, Any] | None = None,
         processed_intent_ids: list[str] | None = None,
+        checkpoint_state: dict[str, str] | None = None,
     ) -> None:
         """Commit bar rows, shadow state, intents and progress atomically."""
         now = datetime.datetime.now().isoformat(timespec="seconds")
         with self._connect() as connection:
+            if checkpoint_state:
+                from quantide.service.minute_checkpoint import write_checkpoint
+
+                write_checkpoint(connection, runtime_id, "dry_run", checkpoint_state)
             for bar in bars:
                 self._write_tracking_bar(
                     connection,
@@ -692,15 +713,8 @@ class TrackingStore:
                     portfolio_id=portfolio_id,
                     bar_slot=bar_slot,
                     bar_interval=bar_interval,
-                    source=str(bar["source"]),
-                    nav=float(bar.get("nav") or 0),
-                    cash=float(bar.get("cash") or 0),
-                    market_value=float(bar.get("market_value") or 0),
-                    positions=list(bar.get("positions") or []),
-                    trades=list(bar.get("trades") or []),
-                    model_hash=str(bar.get("model_hash") or ""),
-                    model_ref=str(bar.get("model_ref") or ""),
-                    write_once=str(bar.get("source") or "") == "actual",
+                    **bar_fields(bar),
+                    write_once=bar["source"] == "actual",
                 )
             if shadow_state is not None:
                 self._write_shadow_state(
@@ -807,7 +821,7 @@ class TrackingStore:
             rows = connection.execute(
                 "SELECT * FROM strategy_next_open_intents WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY target_date, created_at, intent_id",
+                + " ORDER BY target_date, created_at, rowid",
                 params,
             ).fetchall()
         return [self._intent_row(row) for row in rows]

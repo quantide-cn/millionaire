@@ -1,6 +1,7 @@
 """Paper quote matching and atomic execution persistence."""
 
 import datetime
+import math
 import time
 from _thread import RLock
 from copy import deepcopy
@@ -17,6 +18,9 @@ from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Order, Position, Trade
 from quantide.data.sqlite import db
 from quantide.service.fill_pricing import clamp_fill_to_limit, slipped_fill_price
+from quantide.service.paper_open import opening_quote
+from quantide.service.paper_support import exchange_naive, order_reservation, quote_moment
+from quantide.service.paper_volume import VolumeWindow
 
 
 class PaperMatching:
@@ -25,6 +29,10 @@ class PaperMatching:
     if TYPE_CHECKING:
         _lock: RLock
         _closed: bool
+        _volume_windows: dict[str, VolumeWindow]
+
+        def _refresh_quote_symbols(self) -> None: ...
+
         _cash: float
         _principal: float
         _commission: float
@@ -45,9 +53,10 @@ class PaperMatching:
         def _get_today(self) -> datetime.date: ...
         def _now(self) -> datetime.datetime: ...
         def _settle_previous_sessions(self) -> None: ...
+        def factors_ready(self, symbols: set[str]) -> bool: ...
         def _on_limit_update(self, data: dict[str, Any]) -> None: ...
         def _get_price_limits(self, asset: str) -> tuple[float, float]: ...
-        def _in_auction(self, price: float) -> bool: ...
+        def _in_auction(self, now: datetime.datetime | None = None) -> bool: ...
         def _auction_limit_price(self, price: float) -> float: ...
         def awake(self, event_id: Any, result: Any) -> None: ...
 
@@ -71,6 +80,8 @@ class PaperMatching:
                 if self._closed:
                     return
                 self._settle_previous_sessions()
+                if not self.factors_ready(set(self._active_orders)):
+                    return
                 self._update_positions_market_value(data)
 
                 if not self._active_orders:
@@ -81,12 +92,25 @@ class PaperMatching:
                 # 使用 list() 复制 keys，因为可能会在迭代中修改字典
                 for asset in list(self._active_orders.keys()):
                     if asset in data:
-                        self._match_orders_for_asset(asset, data[asset], traded_assets)
+                        quote = data[asset]
+                        execution_instant = self._quote_execution_instant(quote)
+                        self._match_orders_for_asset(asset, quote, traded_assets, execution_instant)
 
                 if traded_assets:
                     self._persist_updates(traded_assets)
+                    self._refresh_quote_symbols()
         except Exception as e:
             logger.exception(e)
+
+    def _quote_execution_instant(self, quote: dict[str, Any]) -> datetime.datetime:
+        """Instant this snapshot executes at: its own stamp, else the broker clock.
+
+        Publishers may stamp a quote with the instant it represents (``ts``),
+        which can differ from the broker's simulated clock.  The stamp wins
+        because it is the exchange time the fill actually happened at; without
+        one, the broker's simulated/exchange clock is the only instant known.
+        """
+        return quote_moment(quote) or self._now()
 
     @staticmethod
     def _normalize_quotes(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -106,7 +130,7 @@ class PaperMatching:
                 value = float(price)
             except (TypeError, ValueError):
                 continue
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 continue
             item = dict(raw)
             item["lastPrice"] = value
@@ -132,17 +156,35 @@ class PaperMatching:
                     pos.mv = pos.shares * last_price
                     pos.profit = pos.mv - (pos.shares * pos.price)
 
+    def _match_opening_order(self, order: Order) -> None:
+        """Match only this deferred order, never replay the open into the whole queue."""
+        quote = opening_quote(order.asset)
+        if quote is None:
+            return
+        capacity = self._volume_windows[order.asset].capacity(quote, opening=True)
+        _, trade = self._try_match(order, quote, capacity, exchange_naive(order.tm))
+        if trade is None:
+            return
+        self._handle_trade_execution(order, trade, order.asset, quote, set())
+        if order.filled >= order.shares:
+            queue = self._active_orders[order.asset]
+            queue.remove(order)
+            if not queue:
+                del self._active_orders[order.asset]
+            self._handle_order_completion(order)
+
     def _match_orders_for_asset(
-        self, asset: str, quote: dict[str, Any], traded_assets: set[str]
+        self,
+        asset: str,
+        quote: dict[str, Any],
+        traded_assets: set[str],
+        execution_instant: datetime.datetime | None = None,
     ) -> None:
         """撮合指定资产的订单。"""
         orders = self._active_orders[asset]
-        # 初始化剩余成交量
-        # 如果 quote 中没有 volume 字段，则假设成交量无限大
-        remaining_shares = float("inf")
-        if "volume" in quote:
-            remaining_shares = quote["volume"] * 100
-
+        if quote.get("volume") == 0:
+            return
+        remaining_shares = self._volume_windows[asset].capacity(quote)
         remaining_orders = []
         for order in orders:
             if remaining_shares <= 0:
@@ -150,7 +192,10 @@ class PaperMatching:
                 continue
 
             matched_shares, trade = self._try_match(
-                order, quote, available_shares_limit=remaining_shares
+                order,
+                quote,
+                available_shares_limit=remaining_shares,
+                execution_instant=execution_instant,
             )
 
             if matched_shares > 0 and trade:
@@ -175,6 +220,8 @@ class PaperMatching:
     ) -> None:
         """处理单次成交逻辑。"""
         before = (self._cash, deepcopy(self._positions), order.filled, order.status)
+        window = self._volume_windows[asset]
+        extra, available = order.extra, window.available
         try:
             order.filled += trade.shares
             order.status = (
@@ -186,9 +233,11 @@ class PaperMatching:
                 pos.mv = pos.shares * quote["lastPrice"]
                 pos.profit = pos.mv - pos.shares * pos.price
             snapshot = self._account_snapshot()
+            window.allocate(order, quote, trade.shares)
             db.save_paper_execution(order, trade, snapshot, self.positions)
         except BaseException:
             self._cash, self._positions, order.filled, order.status = before
+            order.extra, window.available = extra, available
             raise
         self._order_trades[order.qtoid].append(trade)
         traded_assets.add(asset)
@@ -215,8 +264,9 @@ class PaperMatching:
 
     def _account_snapshot(self) -> Asset:
         today = self._get_today()
-        for position in self._positions.values():
-            position.dt = today
+        if not getattr(self, "_strict_factors", False):
+            for position in self._positions.values():
+                position.dt = today
         market_value = sum(position.mv for position in self._positions.values())
         return Asset(
             portfolio_id=self.portfolio_id,
@@ -229,16 +279,28 @@ class PaperMatching:
         )
 
     def _try_match(
-        self, order: Order, quote: dict[str, Any], available_shares_limit: float = float("inf")
+        self,
+        order: Order,
+        quote: dict[str, Any],
+        available_shares_limit: float = float("inf"),
+        execution_instant: datetime.datetime | None = None,
     ) -> tuple[float, Trade | None]:
-        """Check price eligibility, then create one fill bounded by the available quote volume."""
+        """Check price eligibility, then create one fill bounded by the available quote volume.
+
+        A fill executes at the snapshot's own instant.  A quote that carries an
+        earlier instant than the order's submission is stale, and matching it
+        would book a trade before the order existed; that attempt is skipped.
+        """
         last_price = quote.get("lastPrice", 0)
         order_time = order.tm
         if isinstance(order_time, datetime.datetime) and order_time.date() > self._now().date():
             return 0.0, None
+        fill_moment = self._fill_moment(order, execution_instant)
+        if fill_moment is None:
+            return 0.0, None
         if last_price <= 0 or not self._order_price_eligible(order, last_price):
             return 0.0, None
-        if not self._auction_order_eligible(order, last_price):
+        if not self._auction_order_eligible(order, last_price, fill_moment):
             return 0.0, None
 
         match_price = (
@@ -259,8 +321,17 @@ class PaperMatching:
         # same clamp the backtest applies, so the two ends persist one price.
         match_price = clamp_fill_to_limit(order, match_price, order.side)
         matched = min(order.shares - order.filled, available_shares_limit)
+        if order.side == OrderSide.SELL:
+            pos = self._positions.get(order.asset)
+            matched = min(matched, pos.avail, pos.shares) if pos else 0.0
         if matched <= 0:
             return 0.0, None
+        fee = self._calculate_fee(match_price * matched, order.side)
+        if order.side == OrderSide.BUY:
+            matched = self._affordable_shares(order, match_price, matched, fee)
+            if matched <= 0:
+                return 0.0, None
+            fee = self._calculate_fee(match_price * matched, order.side)
         trade = Trade(
             portfolio_id=self.portfolio_id,
             tid=f"t_{order.qtoid}_{int(order.filled + matched)}",
@@ -270,12 +341,71 @@ class PaperMatching:
             shares=matched,
             price=match_price,
             amount=match_price * matched,
-            tm=order.tm or self._now(),
+            tm=fill_moment,
             side=order.side,
             cid="",
-            fee=self._calculate_fee(match_price * matched, order.side),
+            fee=fee,
         )
         return matched, trade
+
+    def _fill_moment(
+        self, order: Order, execution_instant: datetime.datetime | None
+    ) -> datetime.datetime | None:
+        """Return the instant a quote may execute this order, or ``None`` to skip it.
+
+        Both the submission and the quote instant are normalized to naive
+        exchange-local time before comparing: stripping ``tzinfo`` alone would
+        compare a Shanghai 10:00 submission as 10:00 against a UTC-stamped
+        02:00 quote (also 10:00 locally), letting an earlier quote through.
+        Without a published instant the broker clock is the only known time, so
+        an unstamped quote keeps the established clock semantics.
+        """
+        submitted = exchange_naive(order.tm) if isinstance(order.tm, datetime.datetime) else None
+        moment = exchange_naive(execution_instant if execution_instant is not None else self._now())
+        if moment is None:
+            return None
+        if submitted is not None and moment < submitted:
+            return None
+        return moment
+
+    def _affordable_shares(self, order: Order, price: float, matched: float, fee: float) -> float:
+        """Cap one buy fill at the cash this order may actually spend.
+
+        Other working buy orders hold their own reservations back, so a fill
+        can never consume cash those orders need.  This order's own cash is
+        already net of its earlier fills, so it may spend everything left after
+        the other reservations; a shortfall shrinks the fill rather than driving
+        cash negative.  This guard is the last line even when a reservation was
+        under-estimated (for example, several partial fills each paying the
+        minimum commission).
+        """
+        budget = self._cash - self._other_reservations(order)
+        if budget <= 0:
+            return 0.0
+        cost = price * matched + fee
+        if cost <= budget + 1e-9:
+            return matched
+        affordable = int((budget - fee) / price / 100) * 100
+        return float(max(0, min(matched, affordable)))
+
+    def _other_reservations(self, order: Order) -> float:
+        """Cash held by every other working order, excluding ``order`` itself.
+
+        An order that already filled fully is skipped even if this quote's
+        iteration still lists it: its cash has been spent, so counting its
+        original reservation again would wrongly starve the next order.
+        """
+        total = 0.0
+        for orders in self._active_orders.values():
+            for other in orders:
+                if other.qtoid == order.qtoid or other.side != OrderSide.BUY:
+                    continue
+                if float(other.filled) >= float(other.shares):
+                    continue
+                total += order_reservation(
+                    other, self._order_trades.get(other.qtoid, []), self._fee_for
+                )
+        return total
 
     def _slipped_crosses_daily_band(self, order: Order, match_price: float) -> bool:
         """Whether a slipped price strictly crosses this side's known limit.
@@ -309,8 +439,12 @@ class PaperMatching:
             order.side == OrderSide.SELL and order.price <= price
         )
 
-    def _auction_order_eligible(self, order: Order, price: float) -> bool:
-        if not self._in_auction(price) or order.side != OrderSide.BUY or order.price <= 0:
+    def _auction_order_eligible(
+        self, order: Order, price: float, now: datetime.datetime | None = None
+    ) -> bool:
+        if not self._in_auction(now if now is not None else self._now()):
+            return True
+        if order.side != OrderSide.BUY or order.price <= 0:
             return True
         _, up = self._get_price_limits(order.asset)
         at_up_limit = up > 0 and price >= up - 1e-9
@@ -330,6 +464,10 @@ class PaperMatching:
         transfer = amount * self._transfer_fee
         stamp = amount * self._stamp_tax if side == OrderSide.SELL else 0.0
         return commission + transfer + stamp
+
+    def _fee_for(self, amount: float) -> float:
+        """Buy-side fee, the side whose cash must be reserved before a fill."""
+        return self._calculate_fee(amount, OrderSide.BUY)
 
     def _apply_trade_to_portfolio(self, trade: Trade) -> None:
         """应用成交到投资组合（仅更新内存状态）。
@@ -367,11 +505,11 @@ class PaperMatching:
                 )
                 self._positions[trade.asset] = pos
         else:
+            position = self._positions.get(trade.asset)
+            if position is None or trade.shares > min(position.avail, position.shares):
+                raise ValueError("Sell exceeds available position")
             self._cash += trade.amount - trade.fee
-            if trade.asset in self._positions:
-                pos = self._positions[trade.asset]
-                pos.shares -= trade.shares
-                pos.avail -= trade.shares  # Reduce avail immediately
-
-                if pos.shares <= 0:
-                    del self._positions[trade.asset]
+            position.shares -= trade.shares
+            position.avail -= trade.shares
+            if position.shares <= 0:
+                del self._positions[trade.asset]

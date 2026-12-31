@@ -24,7 +24,7 @@ import datetime as dt
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from quantide.data.datasets.wind_tunnel import Status
 from quantide.service.factor_presets import (
@@ -54,16 +54,16 @@ from quantide.service.strategy_wind_tunnel import (
     TunnelInputs,
     TunnelScope,
     badge_for,
+    badge_label,
     declaration_from_class,
     evaluate_strategy,
-    require_paper_eligible,
     scope_fingerprint,
 )
 
 PRODUCTION_DATA_GAP = (
     "工作台只跑离线样本，样本结论不能授权实际行情；"
-    "请使用回测报告中的风洞重检或 millionaire strategy check --backtest <id> "
-    "在本地行情上重检后再转入仿真。"
+    "请使用策略列表中的策略验证或 millionaire strategy check --backtest <id> "
+    "完成验证后再转入仿真。"
 )
 LOCAL_REPLAY_GAP = "该周期的本地行情重放尚未接入；只能使用离线样本证据，不能授权仿真。"
 #: Intervals whose local market can be signed and replayed in an isolated child.
@@ -302,6 +302,10 @@ def selected_features(strategy_cls: Any, config: dict[str, Any]) -> tuple[str, .
 
     requested = config.get("features")
     interval = class_interval(strategy_cls)
+    internal = getattr(strategy_cls, "INTERNAL_FEATURES", ())
+    if internal and requested and tuple(requested) == internal:
+        # Model-native inputs keep their original order even if plugin names collide.
+        return tuple(str(item) for item in requested)
     if not requested:
         defaults = getattr(strategy_cls, "DEFAULT_FEATURES", None)
         if defaults is not None:
@@ -597,7 +601,7 @@ def resolve_backtest_identity(portfolio_id: str) -> tuple[BacktestRun, Any, dict
     if run.status != "finished":
         raise TunnelToolError(
             "backtest_incomplete",
-            f"回测状态为 {run.status}，只有已完成的回测才能发起风洞重检",
+            f"回测状态为 {run.status}，只有已完成的回测才能发起策略验证",
         )
     try:
         strategy_cls = resolve_strategy(run.strategy_name)
@@ -821,7 +825,8 @@ def _market_verdict(
             end,
             badge=Status.UNVERIFIED,
             reason=(
-                "该策略、预设与区间尚未在本地行情上通过风洞；请先运行 millionaire strategy check"
+                "这个策略、预设与区间还没有在本地行情上通过策略验证；"
+                "请先运行 millionaire strategy check"
             ),
             fingerprint=fingerprint,
             data_hash=frames.snapshot.digest,
@@ -867,12 +872,33 @@ def _badge_reason(badge: Status) -> str:
             "请重新运行 millionaire strategy check"
         )
     return (
-        f"本地行情上的风洞结论为 {badge.value}；只有当前指纹 PASS 可转入仿真。"
+        f"本地行情上的策略验证结果为 {badge_label(badge)}（{badge.value}），当前不能转入仿真。"
         "请查看报告中的首个差异并修复后重跑 millionaire strategy check"
     )
 
 
-def require_paper_gate(
+def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None) -> GateVerdict:
+    """Gate the paper deployment of one persisted backtest.
+
+    Deployment is *not* gated on an exact-run local S1–S5 PASS.  It requires a
+    finished backtest, a resolvable strategy, the implementation's qualification
+    (a release-qualified built-in, or a user/external strategy holding one
+    matching structural-identity PASS) and a legal execution model.  Changing a
+    legal range, capital, fees, ordinary parameters or refreshing market data
+    does not require re-running ``strategy check``.
+    """
+    try:
+        strategy_cls = resolve_strategy(run.strategy_name)
+    except ValueError as exc:
+        raise SimulationGateError(
+            f"找不到策略「{run.strategy_name}」，无法核对策略验证结果：{exc}"
+        ) from exc
+    from quantide.service.strategy_deploy_gate import require_backtest_paper_deploy
+
+    return cast(GateVerdict, require_backtest_paper_deploy(strategy_cls, run, config))
+
+
+def deploy_gate_verdict(
     strategy_cls: Any,
     *,
     config: dict[str, Any] | None,
@@ -880,44 +906,40 @@ def require_paper_gate(
     start: dt.date,
     end: dt.date,
     initial_cash: float | None = None,
-    data_home: str | Path | None = None,
 ) -> GateVerdict:
-    """Raise ``SimulationGateError`` unless this identity holds a current PASS."""
-    verdict = current_verdict(
-        strategy_cls,
-        config=config,
-        preset_id=preset_id,
-        start=start,
-        end=end,
-        initial_cash=initial_cash,
-        data_home=data_home,
+    """Return the deploy gate state (see :mod:`quantide.service.strategy_deploy_gate`).
+
+    Avoids the local-market S1–S5 replay: qualification is the structural
+    implementation identity and legality reuses the paper execution-model check.
+    """
+    from quantide.service.strategy_deploy_gate import deploy_verdict
+    from quantide.service.strategy_qualification import qualification_for
+
+    effective = canonical_backtest_config(strategy_cls, config, initial_cash=initial_cash)
+    return cast(
+        GateVerdict,
+        deploy_verdict(
+            strategy_id=_strategy_id(strategy_cls),
+            preset_id=preset_id,
+            start=start,
+            end=end,
+            qualification=qualification_for(strategy_cls, config=effective),
+            execution_gap=paper_execution_gap(strategy_cls, effective),
+        ),
     )
-    require_paper_eligible(verdict.strategy_id, verdict.badge, hint=verdict.reason)
-    return verdict
 
 
-def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None) -> GateVerdict:
-    """Gate the paper deployment of one persisted backtest on its own identity."""
-    if str(getattr(run, "status", "") or "") != "finished":
-        raise SimulationGateError(
-            f"回测状态为 {run.status}，只有已完成的回测并取得当前指纹 PASS 后才能转入仿真。"
-        )
-    try:
-        strategy_cls = resolve_strategy(run.strategy_name)
-    except ValueError as exc:
-        raise SimulationGateError(
-            f"找不到策略 {run.strategy_name}，无法核对风洞状态：{exc}"
-        ) from exc
-    effective = config if config is not None else run.config
-    cash = _resolved_initial_cash(dict(effective or {}), run.initial_cash)
-    return require_paper_gate(
-        strategy_cls,
-        config=effective,
-        preset_id=run.preset_id or None,
-        start=dt.date.fromisoformat(str(run.start_date)),
-        end=dt.date.fromisoformat(str(run.end_date)),
-        initial_cash=cash,
-    )
+def require_implementation_qualified(
+    strategy_cls: Any, config: dict[str, Any] | None = None
+) -> None:
+    """Fail closed unless this implementation's qualification is current.
+
+    Identity-only: it never reads the local market.  It is the gate the deploy
+    and restart paths rely on; it does not require an exact-run S1–S5 report.
+    """
+    from quantide.service.strategy_qualification import qualification_for, require_qualified
+
+    require_qualified(_strategy_id(strategy_cls), qualification_for(strategy_cls, config=config))
 
 
 def backtest_gate_badge(
@@ -928,17 +950,15 @@ def backtest_gate_badge(
     start: dt.date,
     end: dt.date,
     initial_cash: float | None = None,
-    data_home: str | Path | None = None,
 ) -> GateVerdict:
-    """Return the gate state shown on a backtest report; it is informational and never blocks."""
-    return current_verdict(
+    """Return the informational deploy-gate badge for a backtest report."""
+    return deploy_gate_verdict(
         strategy_cls,
         config=config,
         preset_id=preset_id,
         start=start,
         end=end,
         initial_cash=initial_cash,
-        data_home=data_home,
     )
 
 
@@ -953,6 +973,7 @@ __all__ = [
     "config_for_run",
     "current_verdict",
     "declaration_for_config",
+    "deploy_gate_verdict",
     "execution_spec_for",
     "feature_intervals",
     "feature_source_hashes",
@@ -961,7 +982,7 @@ __all__ = [
     "paper_execution_gap",
     "read_market_for",
     "require_backtest_paper_gate",
-    "require_paper_gate",
+    "require_implementation_qualified",
     "resolve_backtest_identity",
     "run_backtest_check",
     "run_class_check",

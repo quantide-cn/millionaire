@@ -111,6 +111,10 @@ ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
 
 用途：执行已收集的 v0.5 全部验收测试节点（覆盖 `AC-50/52/53` 共 81 项、79 项有效，`AC-5224` 为编号跳空撤销、`AC-5325` 按 D-41 延至 v0.6）与 CE `release_gate` e2e 主链路（开启 `--strict-markers --runxfail --disable-socket`），并核验 JUnit 零失败/零 skip/零 xfail 及 `release_ready == True`。e2e 合成行情夹具会在 pytest 临时目录自动生成（无需手工维护 `tests/assets/synthetic/`，要求 0 skip）。
 
+### 内置策略数值回归
+
+涉及策略信号、因子、交易日历、撮合或账本时，按[内置策略数值回归](builtin-strategy-regression.md)选择用例。该页列出七个策略各自的正式基准、统一运行命令，以及如何从干净检出验收。
+
 ### 三模式一致性定向核查
 
 ```bash
@@ -132,7 +136,7 @@ ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
 当改动涉及策略页、交易页、runtime 装配、gateway/tushare stub 或导航时，至少手工检查下面几项：
 
 1. 使用 `QUANTIDE_ENABLE_DEV_STUBS=1` 启动后，日志能确认本地 stub 已启动；CE 不要求配置真实 live gateway。
-2. 策略页能正常打开，已有已完成且采用显式 `next_open` 并通过本地策略风洞（当前指纹 `PASS`）的回测报告时，"转仿真运行"可用；未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
+2. 策略页能正常打开。已有已完成且采用显式 `next_open` 或日线 `cheat_on_close` 的回测报告时，官方内置且只用内置因子的策略按发布认证放行，用户策略或叠加外部因子时要求当前结构身份匹配的策略风洞 `PASS`。未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
 3. `/trade/simulation` 可访问。
 4. `/trade/live` 在 CE 中返回明确的不可用响应（当前为 HTTP 503）。
 5. 旧入口 `/strategy/live` 不得绕过 CE 的 live feature gate。

@@ -21,6 +21,7 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
     from quantide.service.market_data_hub import market_data_hub
     from quantide.service.minute_bar_aggregator import minute_bar_aggregator
     from quantide.service.optimization_tasks import shutdown_optimizations
+    from quantide.service.preopen import preopen
     from quantide.service.quote_monitor import quote_monitor
 
     publisher = modes._quote_publisher
@@ -32,6 +33,7 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
         data_readiness_monitor.stop,
         factor_tracking_service.stop,
         limit_price_refresher.stop,
+        preopen.stop,
         lambda: scheduler.stop(wait=True),
         quote_monitor.stop,
         minute_bar_aggregator.stop,
@@ -44,6 +46,15 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
 
 def recover_interrupted_tasks() -> None:
     """Retain progress and expose interrupted work instead of stale running badges."""
+    # The previous process cannot complete these rounds. Keep awaiting-input
+    # sessions and independent quote observations intact.
+    if "ai_studio_sessions" in db.table_names():
+        with db.db.conn as connection:
+            connection.execute(
+                "UPDATE ai_studio_sessions SET status = CASE status "
+                "WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END "
+                "WHERE status IN ('running', 'cancelling')"
+            )
     tables = {
         "data_sync_tasks": "服务重启中断，可从已完成阶段继续",
         "optimization_runs": "服务重启中断，已保存完成结果",
@@ -66,6 +77,11 @@ def shutdown_components(app: Starlette) -> None:
 
     callbacks = _component_shutdown_callbacks(modes, app)
     runtime = app.state.runtime
+    app.state.runtime_services_started = False
+    # The next lifespan (or a wizard completion) must register its own jobs
+    # against the scheduler instance it starts; this lifespan's registrations
+    # go away with ``scheduler.stop``.
+    app.state.scheduler_jobs_started = False
     if runtime is not None:
         for item in runtime.registry.list():
             broker = runtime.registry.get(item["kind"], item["id"])
@@ -84,32 +100,62 @@ def shutdown_components(app: Starlette) -> None:
     modes._quote_publisher = None
 
 
-def start_runtime_services(app: Starlette) -> None:
+def start_runtime_services(app: Starlette, *, catch_up: bool = True) -> bool:
     """Start long-lived workers only for an app whose lifespan is active.
 
     Creating an app must not leave scheduler or factor-run threads polling a
     config directory that the next test or embedded app is about to replace.
+
+    Each completed step is recorded on ``app.state`` so a retry after a
+    transient failure only repeats the step that failed; ``app.state.
+    runtime_services_error`` keeps that failure available to the caller instead
+    of reporting success after a warning log. Returns True when every runtime
+    service is running.  ``catch_up`` is False for a first-install handoff,
+    which has just run the pipeline itself and must not schedule an immediate
+    duplicate maintenance pass.
     """
     runtime = getattr(app.state, "runtime", None)
     if runtime is None or getattr(app.state, "startup_error", None):
         from quantide.core.scheduler import scheduler
         from quantide.service.factor_tracking import factor_tracking_service
 
+        app.state.runtime_services_started = False
         scheduler.stop(wait=True)
         factor_tracking_service.stop()
-        return
+        return False
+    if getattr(app.state, "runtime_services_started", False) is True:
+        return True
     from quantide.service.data_readiness import data_readiness_monitor
+    from quantide.service.quote_observation import observation
 
     data_readiness_monitor.start()
     try:
         from quantide.service.factor_tracking import factor_tracking_service
-        from quantide.web.pages.system.jobs import _init_scheduler_jobs
 
-        _init_scheduler_jobs()
+        # Subscribe before catch-up maintenance is scheduled so pending quote
+        # observations and the first completion event cannot be missed.
+        observation.start()
+        if not getattr(app.state, "scheduler_jobs_started", False):
+            from quantide.web.pages.system.jobs import _init_scheduler_jobs
+
+            # Keep the default call shape for embedders/tests that patch the
+            # registrar with a zero-argument callable; only the first-install
+            # handoff opts out of the one-shot catch-up pass.
+            if catch_up:
+                _init_scheduler_jobs()
+            else:
+                _init_scheduler_jobs(catch_up=False)
+            app.state.scheduler_jobs_started = True
         recover = bool(getattr(app.state, "enforce_single_instance", False))
         factor_tracking_service.start(recover=recover)
+        app.state.runtime_services_started = True
+        app.state.runtime_services_error = None
+        return True
     except Exception as exc:
-        logger.warning("定时任务注册失败: {}", exc)
+        observation.shutdown()
+        app.state.runtime_services_error = str(exc)
+        logger.exception("定时任务注册失败: {}", exc)
+        return False
 
 
 def warmup_allowed(app: Starlette) -> bool:
@@ -167,7 +213,9 @@ async def application_lifespan(app: Starlette) -> AsyncIterator[None]:
         # it before the background drain and component shutdown close that
         # database, otherwise a late write lands on a removed profile.
         from quantide.service.ai_agent import shutdown_agent_rounds
+        from quantide.service.quote_observation import observation
 
+        observation.shutdown()
         lingering = shutdown_agent_rounds()
         if lingering:
             logger.warning("AI 工坊轮次未在关闭前结束: {}", ", ".join(lingering))

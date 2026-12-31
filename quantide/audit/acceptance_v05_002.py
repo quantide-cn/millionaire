@@ -97,7 +97,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_price_rounding_is_fail_with_hint",
         "test_volume_in_shares_is_fail",
         "test_missing_limit_filled_with_zero_is_fail_on_l1",
-        "test_backfilling_history_with_the_current_st_snapshot_is_fail",
+        "test_backfilling_history_with_the_current_st_snapshot_is_advisory_warning",
     ),
     "AC-5212": _nodes(f"{_D}/test_compare.py", "test_adjust_is_compared_by_sign_only"),
     "AC-5213": _nodes(
@@ -131,7 +131,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
     + _nodes(
         f"{_D}/test_sample_case_coverage.py",
         "test_every_required_bars_case_exists_for_every_market",
-        "test_beijing_suspension_is_the_only_uncovered_bars_cell",
+        "test_suspension_cases_are_no_longer_required",
     ),
     "AC-5216": _nodes(
         f"{_D}/test_provider_cli.py",
@@ -142,7 +142,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5217": _nodes(
         f"{_S}/test_ai_provider_tools.py",
-        "test_tool_set_is_exactly_the_five_provider_tools",
+        "test_tool_set_is_exactly_the_four_provider_tools",
         "test_no_shell_path_or_url_tool_is_exposed",
         "test_wind_tunnel_passes_a_correct_provider",
         "test_tools_never_place_a_token_in_the_result",

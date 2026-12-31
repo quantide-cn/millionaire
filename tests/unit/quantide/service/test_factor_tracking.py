@@ -12,8 +12,9 @@ import polars as pl
 import pytest
 
 from quantide.service import factor_tracking
+from quantide.service import factor_tracking_store as store
 from quantide.service.factor_runs import FactorRunStore, RunBudget, RunFence
-from quantide.service.factor_tracking_summary import summary_path, tracking_summary
+from quantide.service.factor_tracking_summary import tracking_summary
 
 _DAYS = [dt.date(2024, 1, 2) + dt.timedelta(days=index) for index in range(12)]
 
@@ -125,6 +126,7 @@ def test_refresh_writes_snapshot_with_horizons(monkeypatch) -> None:
 
     assert state["current"] is not None
     snapshot = state["current"]
+    assert factor_tracking.load_state("bias_5") == state
     assert snapshot["factor_id"] == "bias_5"
     assert snapshot["status"] == "ok"
     assert snapshot["primary_holding_days"] == 5
@@ -151,6 +153,130 @@ def test_group_refresh_shares_one_panel(monkeypatch) -> None:
     assert len(calls) == 1
     assert factor_tracking.tracking_view("bias_5").status == "normal"
     assert factor_tracking.tracking_view("rs_board_5d").status == "normal"
+
+
+def test_shared_daily_labels_match_independent_studies() -> None:
+    from dataclasses import replace
+
+    from quantide.service.factor_study import _study_horizons
+    from quantide.service.factor_tracking_inputs import TrackingPanel
+
+    # Shuffled rows, a suspended asset, invalid prices, distinct nulls and ties.
+    raw = (
+        _panel()
+        .filter(~((pl.col("asset") == "000001") & (pl.col("date") == _DAYS[4])))
+        .with_columns(
+            pl.when(pl.col("asset") != "000002").then(pl.col("bias_5").floor()).alias("custom"),
+            pl.when(pl.col("asset") != "000003").then(pl.col("open")).alias("open"),
+        )
+        .sample(fraction=1, shuffle=True, seed=42)
+    )
+    batch = TrackingPanel(raw, _DAYS[-1], tuple(_DAYS))
+    base = factor_tracking.load_profile("bias_5")
+    for price in ("open", "close"):
+        for factor in ("bias_5", "custom"):
+            profile = replace(base, factor_id=factor, price_field=price)
+            batch.prepare(profile)
+            actual = batch.horizons(profile)
+            expected = _study_horizons(
+                factor,
+                batch.start,
+                batch.cutoff,
+                profile.effective_holding_days,
+                batch.panel,
+                batch.cutoff,
+                batch.days,
+                price,
+                None,
+            )
+            assert [r.as_dict() for r in actual] == [r.as_dict() for r in expected]
+            if factor == "bias_5":
+                shared = batch._forward(1)
+            else:
+                assert batch._forward(1) is shared
+
+
+def _count_builds(monkeypatch) -> list[str]:
+    built: list[str] = []
+    original = factor_tracking._build_snapshot
+
+    def counting(factor_id, *args, **kwargs):
+        built.append(factor_id)
+        return original(factor_id, *args, **kwargs)
+
+    monkeypatch.setattr(factor_tracking, "_build_snapshot", counting)
+    return built
+
+
+def test_resume_group_skips_current_and_prioritizes_missing(monkeypatch) -> None:
+    """An automatic retry must resume, not restart the batch from the top."""
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["bias_5", "rs_board_5d"], "3y", force=False)
+
+    # ``bias_5`` is already current; only the missing factor is computed.
+    assert built == ["rs_board_5d"]
+
+
+def test_resume_group_computes_missing_factor_before_stale_ones(monkeypatch) -> None:
+    panel = _panel().with_columns(pl.col("bias_5").alias("bias_20"))
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: panel)
+    factor_tracking.refresh_factor("bias_5")
+    # A stale success (older source revision) still needs a recompute.
+    monkeypatch.setattr(
+        factor_tracking,
+        "_source_versions",
+        lambda **_: _source(source_token=[2.0, "2024-01-13"], source_market_version="market-2"),
+    )
+    factor_tracking.refresh_factor("rs_board_5d")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["rs_board_5d", "bias_5", "bias_20"], "3y", force=False)
+
+    # The never-computed factor comes first, then the now-stale success.
+    assert built == ["bias_20", "bias_5"]
+
+
+def test_explicit_force_group_recomputes_every_selected_factor(monkeypatch) -> None:
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["bias_5"], "3y", force=True)
+
+    assert built == ["bias_5"]
+
+
+def test_cancelled_batch_retry_computes_only_remaining_factors(monkeypatch) -> None:
+    """Cancelling mid-batch leaves finished factors intact for the retry."""
+    panel = _panel().with_columns(pl.col("bias_5").alias("bias_20"))
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: panel)
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    checks: list[bool] = []
+
+    def _cancel_after_first() -> bool:
+        checks.append(True)
+        return bool(built)
+
+    with pytest.raises(InterruptedError):
+        factor_tracking._refresh_group(
+            ["bias_5", "rs_board_5d", "bias_20"], "3y", should_cancel=_cancel_after_first
+        )
+
+    # Missing factors run first (deterministic order); the cancel lands after
+    # the first one, so the second missing factor never starts.
+    assert built == ["bias_20"]
+    assert factor_tracking.load_state("bias_20")["last_attempt"]["status"] == "succeeded"
+    assert factor_tracking.load_state("rs_board_5d")["last_attempt"]["status"] == "cancelled"
+
+    resumed = _count_builds(monkeypatch)
+    factor_tracking._refresh_group(["bias_5", "rs_board_5d", "bias_20"], "3y", force=False)
+    # Both completed factors stay finished; only the cancelled one retries.
+    assert resumed == ["rs_board_5d"]
 
 
 def test_failed_refresh_keeps_previous_snapshot(monkeypatch) -> None:
@@ -270,6 +396,7 @@ def test_reset_keeps_monotonic_revision_and_supersedes_old_runs(monkeypatch) -> 
         "profile_revision": 1,
         "profile_hash": factor_tracking._profile_hash(stale),
     }
+    factor_tracking._begin_attempt("bias_5", "run", dt.datetime.now(dt.UTC))
     state = factor_tracking._publish_snapshot(
         "bias_5", stale, snapshot, dt.datetime.now(dt.UTC), "run", "start"
     )
@@ -323,6 +450,7 @@ def test_revoked_owner_cannot_publish_after_fence_pause(tmp_path) -> None:
                 resume.wait(2)
             return valid
 
+    factor_tracking._begin_attempt("bias_5", run_id, dt.datetime.now(dt.UTC))
     fence = PausingFence(store, run_id, "old")
     snapshot = {
         "status": "ok",
@@ -369,6 +497,7 @@ def test_insufficient_snapshot_does_not_replace_success(monkeypatch) -> None:
         "data_cutoff": "2024-01-13",
         "idempotency_key": "insufficient-run",
     }
+    factor_tracking._begin_attempt("bias_5", "run", dt.datetime.now(dt.UTC))
     state = factor_tracking._publish_snapshot(
         "bias_5", profile, insufficient, dt.datetime.now(dt.UTC), "run", "start"
     )
@@ -396,7 +525,9 @@ def test_older_data_snapshot_cannot_replace_newer_current() -> None:
         "idempotency_key": "older",
     }
     now = dt.datetime.now(dt.UTC)
+    factor_tracking._begin_attempt("bias_5", "run-new", now)
     factor_tracking._publish_snapshot("bias_5", profile, newer, now, "run-new", "start")
+    factor_tracking._begin_attempt("bias_5", "run-old", now)
     state = factor_tracking._publish_snapshot("bias_5", profile, older, now, "run-old", "start")
     assert state["current"] == newer
     assert state["last_attempt"]["status"] == "superseded"
@@ -456,7 +587,9 @@ def test_older_input_token_cannot_replace_newer_snapshot() -> None:
         "data_hash": "old",
         "idempotency_key": "older",
     }
+    factor_tracking._begin_attempt("bias_5", "run-new", now)
     factor_tracking._publish_snapshot("bias_5", profile, newer, now, "run-new", "start")
+    factor_tracking._begin_attempt("bias_5", "run-old", now)
     state = factor_tracking._publish_snapshot("bias_5", profile, older, now, "run-old", "start")
     assert state["current"] == newer
     assert state["last_attempt"]["status"] == "superseded"
@@ -568,9 +701,7 @@ def test_group_source_advance_queues_every_active_factor(monkeypatch) -> None:
 def test_interrupted_attempt_with_latest_snapshot_requires_backfill(monkeypatch) -> None:
     monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
     factor_tracking.refresh_factor("bias_5")
-    state = factor_tracking.load_state("bias_5")
-    state["last_attempt"] = {"status": "interrupted"}
-    factor_tracking._write_state("bias_5", state)
+    store.record("bias_5", {"status": "interrupted"})
     assert factor_tracking._needs_backfill()
 
 
@@ -584,10 +715,7 @@ def test_stale_market_data_is_reported_without_hiding_success(monkeypatch) -> No
 
 
 def test_recover_marks_running_attempt_as_interrupted() -> None:
-    factor_tracking._write_state(
-        "bias_5",
-        {"current": None, "last_attempt": {"status": "running", "run_id": "old"}},
-    )
+    store.record("bias_5", {"status": "running", "run_id": "old"})
     factor_tracking._recover_interrupted()
     attempt = factor_tracking.load_state("bias_5")["last_attempt"]
     assert attempt["status"] == "interrupted"
@@ -709,9 +837,9 @@ def test_tracking_summary_keeps_overview_fields_only() -> None:
         },
         "common_cohort": {"daily": [1, 2, 3]},
     }
-    factor_tracking._write_state(
-        "bias_5", {"current": current, "last_attempt": {"status": "succeeded"}}
-    )
+    with store.transaction() as db:
+        store.publish(db, "bias_5", current)
+        store.write_attempt(db, "bias_5", {"status": "succeeded"})
 
     view = tracking_summary(
         "bias_5",
@@ -735,8 +863,62 @@ def test_tracking_summary_keeps_overview_fields_only() -> None:
         "diagnostics",
     }
     assert view.status == "normal"
-    summary_file = summary_path(factor_tracking._root(), "bias_5")
-    assert summary_file.exists()
-    assert len(summary_file.read_text(encoding="utf-8")) < len(
-        factor_tracking._state_path("bias_5").read_text(encoding="utf-8")
+    assert factor_tracking.load_state("bias_5")["current"] == current
+    assert not (factor_tracking._root() / "summaries").exists()
+    assert not (factor_tracking._root() / "snapshots").exists()
+
+
+def test_daily_history_and_rolling_evaluations(monkeypatch) -> None:
+    root = factor_tracking._root()
+    legacy = root / "snapshots" / "bias_5.json.bak"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"current":{"status":"ok"}}', encoding="utf-8")
+    assert factor_tracking.load_state("bias_5")["current"] is None
+    raw = _panel()
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda *_: raw)
+    first = factor_tracking.refresh_factor("bias_5")["current"]
+    factor_tracking.refresh_factor("bias_5")
+    with store.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM tracking_evaluations").fetchone()[0] == 3
+        for holding, metrics in first["horizon_metrics"].items():
+            rows = db.execute(
+                "SELECT signal_date, rank_ic, rank_samples FROM tracking_daily "
+                "JOIN tracking_series USING(series_id) WHERE holding_days=? ORDER BY signal_date",
+                (holding,),
+            )
+            assert [tuple(r) for r in rows] == [
+                (p["date"], p["ic"], p["n_samples"]) for p in metrics["daily_ic"]
+            ]
+        assert db.execute("SELECT COUNT(*) FROM factor_runs").fetchone()[0] == 0
+    assert legacy.read_text(encoding="utf-8") == '{"current":{"status":"ok"}}'
+    assert list(legacy.parent.iterdir()) == [legacy]
+    monkeypatch.setattr(factor_tracking, "factor_version", lambda _: "another-version")
+    monkeypatch.setattr(
+        "quantide.service.factor_tracking_inputs.factor_version", lambda _: "another-version"
     )
+    factor_tracking.refresh_factor("bias_5")
+    with store.transaction() as db:
+        summaries = list(db.execute("SELECT summary FROM tracking_evaluations"))
+        assert len(summaries) == 6
+        assert all('"daily_ic"' not in row[0] and '"assets"' not in row[0] for row in summaries)
+
+
+def test_late_attempt_and_failed_commit_leave_success_untouched(monkeypatch) -> None:
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda *_: _panel())
+    now = dt.datetime.now(dt.UTC)
+    factor_tracking._begin_attempt("bias_5", "old", now)
+    latest = factor_tracking.refresh_factor("bias_5")
+    store.record("bias_5", {"status": "failed", "run_id": "old"})
+    assert factor_tracking.load_state("bias_5") == latest
+    with store.transaction() as db:
+        db.execute("""CREATE TRIGGER reject_publish BEFORE INSERT ON tracking_current
+                    BEGIN SELECT RAISE(ABORT, 'test rollback'); END""")
+    monkeypatch.setattr(
+        factor_tracking, "_source_versions", lambda **_: _source(source_market_version="revised")
+    )
+    state = factor_tracking.refresh_factor("bias_5")
+    assert state["last_attempt"]["status"] == "failed"
+    assert state["current"] == latest["current"]
+    with store.transaction() as db:
+        keys = {r[0] for r in db.execute("SELECT idempotency_key FROM tracking_evaluations")}
+        assert keys == {latest["current"]["idempotency_key"]}

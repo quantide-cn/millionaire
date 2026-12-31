@@ -54,7 +54,7 @@ v0.6 的全新存储基线是 SQLite v1 加两份只读版本清单：配置目�
 
 已有目录缺少清单时不会自动补写；旧版数据库也不会被 adopt。v0.6 不支持从 v0.5 或更早版本升级；后续正式版本才通过迁移链演进。管理已有安装时仍按上一节完整保留配置与行情目录。
 
-Web 启动现在先经过只读守卫 `quantide.migrations.inspect_startup_profile`：`quantide.app` 在导入页面模块和工厂之前检查，`create_app` 再检查一次。已有数据库先只读核对可读性与版本，再从持久化 `app_state.app_home`（其次同目录 data 清单、再次显式 `QUANTIDE_DATA_HOME`）定位数据目录，最后以 `inspect_production_profile` 判定；不会在已有 profile 时猜默认目录。只有完整 `CURRENT` 才通过无 DDL 的 `SQLiteDB.open_existing` 打开，不再运行 `_init_tables` 补列/建表。legacy、较新版、半成品、清单缺失、配对或摘要不符都会在写连接、认证表、恢复任务、扩展加载和后台任务之前拒绝，三个 profile 文件与目录内容不变；另一个进程持有 profile 初始化锁时以 `LOCKED` 零超时拒绝，不等待、不抢占。全新候选使用与 initializer 相同的只读 freshness 规则：只接受不存在或仅含空初始化锁与 `.session-key`/`.session-key.lock` 的目录，任何未知内容在页面导入前直接拒绝。空目录保留既有全新入口并创建同目录 v1 profile；数据库存在但清单缺失的目录不按全新处理。同一进程已打开该数据库时，只有 live connection 重新验证真实 `CURRENT`（路径、历史、校验和、冻结结构、两份清单配对）后才复用，路径或 `db.init` 本身不构成放行。向导最终数据目录选择、健康/版本 payload、`doctor` / `migrate check` 已接入；迁移写入链、覆盖既有 profile 的生产恢复、安装器编排和 Skill 分发仍未接入。向导/设置页把 `app_home` 改到新目录时还需在该目录建立 `data_manifest`，否则重启会在定位数据目录处 fail-closed。剩余风险：同目录 fresh profile 的清单位于 config home，而向导写入 `app_home` 前业务 `get_data_home()` 仍读取默认/环境行情目录；本轮守卫只验证 profile 清单，不重绑业务数据根。
+Web 启动现在先经过只读守卫 `quantide.migrations.inspect_startup_profile`：`quantide.app` 在导入页面模块和工厂之前检查，`create_app` 再检查一次。已有数据库先只读核对可读性与版本，再从持久化 `app_state.app_home`（其次同目录 data 清单、再次显式 `QUANTIDE_DATA_HOME`）定位数据目录，最后以 `inspect_production_profile` 判定；不会在已有 profile 时猜默认目录。只有完整 `CURRENT` 才通过无 DDL 的 `SQLiteDB.open_existing` 打开，不再运行 `_init_tables` 补列/建表。legacy、较新版、半成品、清单缺失、配对或摘要不符都会在写连接、认证表、恢复任务、扩展加载和后台任务之前拒绝，三个 profile 文件与目录内容不变；另一个进程持有 profile 初始化锁时以 `LOCKED` 零超时拒绝，不等待、不抢占。全新候选使用与 initializer 相同的只读 freshness 规则：只接受不存在或仅含空初始化锁与 `.session-key`/`.session-key.lock` 的目录，任何未知内容在页面导入前直接拒绝。空目录保留既有全新入口并创建同目录 v1 profile；数据库存在但清单缺失的目录不按全新处理。同一进程已打开该数据库时，只有 live connection 重新验证真实 `CURRENT`（路径、历史、校验和、冻结结构、两份清单配对）后才复用，路径或 `db.init` 本身不构成放行。向导最终数据目录选择、健康/版本 payload、`doctor` / `migrate check`、迁移写入链以及 `install.sh` 的测试 registry 编排已接入。覆盖既有 profile 的生产恢复/回滚和官方 Skill 随安装包分发仍未提供。向导/设置页把 `app_home` 改到新目录时还需在该目录建立 `data_manifest`，否则重启会在定位数据目录处 fail-closed。剩余风险：同目录 fresh profile 的清单位于 config home，而向导写入 `app_home` 前业务 `get_data_home()` 仍读取默认/环境行情目录；本轮守卫只验证 profile 清单，不重绑业务数据根。
 
 ### 只读存储诊断：`doctor` 与 `migrate check`
 
@@ -110,15 +110,15 @@ Web 启动现在先经过只读守卫 `quantide.migrations.inspect_startup_profi
 
 ## 升级与卸载
 
-升级前做一致性备份，下载并校验同平台新版本，再重复运行安装程序。**注意（升级重启与门禁语义）**：服务重启恢复运行中的仿真策略时，会用当前用户策略源码、配置、外部因子源码与当前程序版本号（`quantide.__version__`）重新计算指纹，并与部署时持久化的 `gate_fingerprint` 及 `PASS` 报告核对。**版本升级或代码/参数修改后，原运行中的仿真策略不会自动恢复运行**，而是会被门禁拦截并标为 `blocked`（同时写入严重风险事件“重启恢复被门禁阻止”），需要重新运行本地行情策略风洞（拿到当前 `PASS`）后再重新转入仿真；缺少 `gate_fingerprint` 的旧版部署规格同样不会自动恢复。
+升级前做一致性备份，下载并校验同平台新版本，再重复运行安装程序。**升级后仿真策略如何恢复**：系统自带策略（且只用内置因子）经过官方验证，程序升级后服务重启时会自动继续运行，不需要重新做策略验证；升级可能让自带策略的表现与以前不同，建议重新跑一次回测确认效果（“策略验证”检查策略代码有没有错误，和“回测”看收益是两回事）。自己开发的策略或带自定义因子的策略，升级后如果策略内容或自定义因子内容有变化，就不会自动恢复，会在「交易(仿真)」页显示「已暂停」和需要重新做一次策略验证的提示；重新验证通过并重新转入仿真后才会继续运行。旧版本保存的仿真记录缺少核验信息时，系统自带策略同样会自动继续运行，自己开发的策略则需要重新验证。
 
-此外升级至 v0.5 需留意行为变更：自定义 Dataset Provider 启用更严格的模块白名单静态扫描（旧自定义 `PASS` 可能转为 `STALE`/`FAIL`）；损坏的 `registry.json` 直接报错阻断而不静默回退；回测默认滑点为 `0.001`，`stamp_tax` 统一折叠入 `stamp_duty`；30 分钟策略禁用 `cheat_on_close`。升级成功后核对服务版本、数据目录、扩展加载和关键报告。macOS 安装脚本会在新服务检查失败时尝试恢复上一程序版本；它不代替数据迁移前的备份。
+此外升级至 v0.5 需留意行为变更：自定义 Dataset Provider 启用更严格的模块白名单静态扫描（旧自定义 `PASS` 可能转为 `STALE`/`FAIL`）；损坏的 `registry.json` 直接报错阻断而不静默回退；回测默认滑点为 `0.001`，`stamp_tax` 统一折叠入 `stamp_duty`；日线策略的 `cheat_on_close` 需要实时行情，30 分钟仅内置策略的受信入口支持。升级成功后核对服务版本、数据目录、扩展加载和关键报告。macOS 安装脚本会在新服务检查失败时尝试恢复上一程序版本；它不代替数据迁移前的备份。
 
 默认卸载保留持久数据及扩展。Ubuntu `apt remove` 保留，`apt purge` 删除持久目录；Windows 卸载中的显式删除数据选项会清除，macOS 使用安装时输出的卸载脚本。重新安装前明确是保留旧账户还是创建新实验，不要误将旧柜台数据库当作新本金。
 
 ## 服务器与重启
 
-Ubuntu/Windows 系统服务随开机启动；macOS 默认 LaunchAgent 随用户登录启动，无人登录服务器需另外配置系统 LaunchDaemon，见[安装](native-installation.md)。同版本下的自动进程恢复与门禁快速复核（未升级/未改代码及因子）已经纳入验收，真实操作系统断电及多个完整交易日无人值守的范围见[平台验证边界](scope.md)。
+Ubuntu/Windows 系统服务随开机启动；macOS 默认 LaunchAgent 随用户登录启动，无人登录服务器需另外配置系统 LaunchDaemon，见[安装](native-installation.md)。同版本下的自动进程恢复与启动前快速复核（未升级/未改代码及因子）已经纳入验收，真实操作系统断电及多个完整交易日无人值守的范围见[平台验证边界](scope.md)。
 
 ## v0.6 已知限制
 

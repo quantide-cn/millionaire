@@ -160,7 +160,7 @@ def test_strategy_runtime_manager_restart_recovery_skips_blocked_specs(
     spec = manager._runtime_specs["live:gateway:demo-1"]
     assert spec["status"] == "blocked"
     assert spec["block_scope"] == "strategy"
-    assert any(event["title"] == "重启恢复跳过封锁运行时" for event in manager.list_risk_events())
+    assert any(event["title"] == "仿真未能自动恢复运行：仍在风控封锁中" for event in manager.list_risk_events())
 
 
 def test_strategy_runtime_manager_backtest_deployment_modes_only_reports_active_runtime():
@@ -514,6 +514,20 @@ def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
     )
 
     with monkeypatch.context() as m:
+        # The production close-mode path requires a fresh realtime quote batch.
+        # This unit test exercises runtime wiring with a broker stub, so provide
+        # the explicit freshness precondition instead of starting the feed.
+        m.setattr(
+            "quantide.service.runtime_quotes.RuntimeQuotes.live_quotes_fresh",
+            lambda *_args, **_kwargs: True,
+        )
+        async def _direct_close(self, now):
+            await self._run_direct(now)
+
+        m.setattr(
+            "quantide.service.strategy_session.StrategySession._daily_close_window_signal",
+            _direct_close,
+        )
         m.setattr(
             _rt_mod.strategy_loader,
             "load_from_cache",

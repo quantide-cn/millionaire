@@ -16,7 +16,6 @@ from loguru import logger
 from quantide.config.features import supports_live_trading
 from quantide.config.paths import get_app_config_dir, get_app_db_path, normalize_data_home
 from quantide.config.settings import (
-    get_data_source,
     get_dingtalk_access_token,
     get_dingtalk_keyword,
     get_dingtalk_secret,
@@ -104,7 +103,7 @@ class InitWizardService:
         state.notify_mail_server = get_mail_server()
         state.tushare_token = get_tushare_token()
         state.epoch = settings.epoch
-        state.history_years = 3
+        state.history_years = 1
         state.history_start_date = self._compute_history_start_date(
             epoch=state.epoch,
             years=state.history_years,
@@ -192,6 +191,17 @@ class InitWizardService:
         """
         state = self.get_state()
         return state.is_fully_initialized
+
+    def is_first_install(self) -> bool:
+        """Decide public wizard access from durable facts, not the current step or UI cache."""
+        self._ensure_db()
+        # Do not use get_state(): its display fallback treats I/O errors as a fresh profile.
+        rows = db["app_state"].rows_where("id = ?", (1,), limit=1)
+        row = next(iter(rows), None)
+        if row is None:
+            return True
+        state = AppState.from_dict(dict(row))
+        return not state.init_completed and state.init_completed_at is None
 
     def get_feature_status(self) -> dict[str, bool]:
         """获取各功能的可用状态
@@ -462,30 +472,32 @@ class InitWizardService:
         epoch: datetime.date,
         tushare_token: str,
         history_years: int,
-        data_source: str = "tushare",
-        minute30_mode: str = "example_pool",
+        data_source: str = "auto",
+        minute30_mode: str = "all_shsz",
     ) -> None:
         """保存数据初始化配置.
 
         Args:
             epoch: 数据起点日期。
-            data_source: 当前数据源。
-            tushare_token: tushare token。
-            history_years: 历史下载年数。
+            data_source: 数据源名称或 ``auto``（填写 Token 自动选 Tushare，留空自动选 BaoStock）。
+            tushare_token: tushare token（选配）。
+            history_years: 历史下载年数（默认 1 年）。
             minute30_mode: 30 分钟线下载档位（example_pool/all_shsz/none）。
         """
         if minute30_mode not in {"example_pool", "all_shsz", "none"}:
             raise ValueError(f"不支持的 30 分钟线下档位: {minute30_mode}")
         years = max(1, int(history_years))
-        normalized_source = (
-            str(data_source or get_data_source() or "tushare").strip().lower() or "tushare"
-        )
         normalized_token = str(tushare_token or "").strip()
+        requested_source = str(data_source or "").strip().lower()
+        if requested_source in {"", "auto", "multi"}:
+            normalized_source = "tushare" if normalized_token else "baostock"
+        else:
+            normalized_source = requested_source
+            if normalized_source == "tushare" and not normalized_token:
+                normalized_source = "baostock"
         registry = register_builtin_fetchers()
         if normalized_source not in registry.list_names():
             raise ValueError(f"不支持的数据源: {normalized_source}")
-        if normalized_source == "tushare" and not normalized_token:
-            raise ValueError("必须填写 Tushare Token")
         state = self.get_state()
         state.epoch = epoch
         state.data_source = normalized_source
@@ -495,7 +507,7 @@ class InitWizardService:
         state.minute30_mode = minute30_mode
         state.history_start_date = self._compute_history_start_date(epoch, years)
         self.save_state(state)
-        logger.info("数据初始化配置已保存")
+        logger.info("数据初始化配置已保存（主源: {}）", normalized_source)
 
     def test_gateway_connection(
         self,
@@ -618,7 +630,11 @@ class InitWizardService:
 
     def reset_initialization(self) -> None:
         """重置初始化状态（用于重新初始化）"""
+        previous = self.get_state(force_refresh=True)
         state = self._build_default_state()
+        # Reset the workflow, never reopen anonymous provisioning for an installed profile.
+        if not self.is_first_install():
+            state.init_completed_at = previous.init_completed_at or datetime.datetime.now()
         self.save_state(state)
         logger.warning("初始化状态已重置")
 

@@ -12,10 +12,52 @@ from quantide.core.enums import FrameType
 from quantide.core.ports import HistoricalDataFetcherPort
 from quantide.core.ports.data_fetcher import ErrorRecord
 from quantide.core.singleton import singleton
+from quantide.data.datasets.schema import DAILY_STORAGE_SCHEMA
 from quantide.data.fetchers.registry import get_data_fetcher
 from quantide.data.helper import hfq_adjustment, qfq_adjustment
 from quantide.data.models.calendar import Calendar
 from quantide.data.stores.base import ParquetStorage
+
+
+def _invalid_adjustment_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return rows whose required cumulative adjustment factor is unusable."""
+    if "adjust" not in frame.columns or "asset" not in frame.columns or "date" not in frame.columns:
+        return frame.iloc[0:0]
+    values = pd.to_numeric(frame["adjust"], errors="coerce")
+    valid = values.notna() & values.gt(0)
+    return frame.loc[~valid, ["date", "asset"]].copy()
+
+
+def _sanitize_daily_fetch(
+    frame: pd.DataFrame,
+    errors: ErrorRecord,
+    requested: list[datetime.date],
+    source: str,
+) -> pd.DataFrame:
+    from quantide.data.coverage import require_date_coverage
+    from quantide.service.data_gaps import record_adjustment_gaps
+
+    adjustment_rows = _invalid_adjustment_rows(frame)
+    requested_dates = {pd.Timestamp(value).date() for value in requested}
+    source_dates = (
+        {pd.Timestamp(value).date() for value in frame["date"].tolist()}
+        if not frame.empty and "date" in frame.columns
+        else set()
+    )
+    invalid_dates = {pd.Timestamp(value).date() for value in adjustment_rows["date"].tolist()}
+    adjustment_errors = [error for error in errors if str(error[0]) == "adj_factor"]
+    other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
+    if other_errors:
+        raise RuntimeError(f"日线源同步失败: {other_errors}")
+    if adjustment_errors and adjustment_rows.empty:
+        raise RuntimeError(f"日线源同步失败: {adjustment_errors}")
+    if not adjustment_rows.empty:
+        record_adjustment_gaps(adjustment_rows.itertuples(index=False), source=source)
+        frame = frame.loc[~frame.index.isin(adjustment_rows.index)].copy()
+    missing_without_adjustment_rows = requested_dates - source_dates - invalid_dates
+    if missing_without_adjustment_rows:
+        require_date_coverage(frame, missing_without_adjustment_rows, "daily_bars")
+    return frame
 
 
 @singleton
@@ -66,6 +108,8 @@ class DailyBars(ParquetStorage):
             error_handler=None,
             partition_levels=("year", "month") if is_dir else None,
             date_as_date=True,
+            scan_schema=dict(DAILY_STORAGE_SCHEMA),
+            write_schema=dict(DAILY_STORAGE_SCHEMA),
         )
         if is_dir:
             self._migrate_legacy_partitions()
@@ -108,15 +152,13 @@ class DailyBars(ParquetStorage):
         dates: list[datetime.date] | datetime.date,
         phase_callback: Callable[[str], None] | None = None,
     ) -> tuple[pd.DataFrame, ErrorRecord]:
-        from quantide.data.coverage import require_date_coverage
+        from quantide.config.settings import get_data_source
 
         assert self._data_fetcher is not None
         frame, errors = self._data_fetcher.fetch_bars_ext(dates, phase_callback=phase_callback)
-        if errors:
-            raise RuntimeError(f"日线源同步失败: {errors}")
         requested = [dates] if isinstance(dates, datetime.date) else dates
-        require_date_coverage(frame, requested, "daily_bars")
-        return frame, errors
+        requested_dates = [pd.Timestamp(value).date() for value in requested]
+        return _sanitize_daily_fetch(frame, errors, requested_dates, get_data_source()), []
 
     def rec_counts_per_date(
         self, start: datetime.date | None = None, end: datetime.date | None = None
@@ -141,7 +183,12 @@ class DailyBars(ParquetStorage):
         if "volume" in columns:
             exprs.append(pl.col("volume").cast(pl.Float64).alias("volume"))
         if "is_st" in columns:
-            exprs.append(pl.col("is_st").fill_null(False).cast(pl.Boolean).alias("is_st"))
+            exprs.append(pl.col("is_st").cast(pl.Boolean).alias("is_st"))
+        if "adjust" in columns:
+            exprs.append(pl.col("adjust").cast(pl.Float64).alias("adjust"))
+        # Never invent a factor or a False ST flag for an unknown value.  A
+        # missing factor is a readiness gap, not "no adjustment"; a null is_st
+        # means "ST status unknown", not "not ST".
 
         if exprs:
             frame = frame.with_columns(exprs)
@@ -291,7 +338,12 @@ class DailyBars(ParquetStorage):
             return 0.0, 0.0
 
         row = df.row(0, named=True)
-        return row.get("down_limit", 0.0), row.get("up_limit", 0.0)
+        stamp = row.get("date")
+        if isinstance(stamp, datetime.datetime):
+            stamp = stamp.date()
+        if stamp != dt:
+            return 0.0, 0.0
+        return row.get("down_limit") or 0.0, row.get("up_limit") or 0.0
 
     def get_close_adjust_factor(
         self, assets: list[str], start: datetime.date, end: datetime.date

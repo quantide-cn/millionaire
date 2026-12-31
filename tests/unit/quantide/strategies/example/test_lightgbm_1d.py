@@ -127,13 +127,7 @@ def test_required_datasets_match_the_columns_the_strategy_reads() -> None:
     """AC-5313: the declaration names real inputs, not a wish list."""
     from quantide.data.datasets.schema import CORE_DATASETS
 
-    assert LightGBM1DStrategy.REQUIRED_DATASETS == (
-        "bars:1d",
-        "security_list",
-        "st_status",
-        "limit_price",
-        "adj_factor",
-    )
+    assert LightGBM1DStrategy.REQUIRED_DATASETS == ("bars:1d", "security_list")
     assert set(LightGBM1DStrategy.REQUIRED_DATASETS) <= set(CORE_DATASETS)
 
 
@@ -581,9 +575,7 @@ def test_build_strategy_rows_shows_display_name_and_interval_not_one_click_selec
         lambda name: pl.DataFrame(),
     )
 
-    rows = strategy_page._build_strategy_rows(
-        {"LightGBM1DStrategy": LightGBM1DStrategy}
-    )
+    rows = strategy_page._build_strategy_rows({"LightGBM1DStrategy": LightGBM1DStrategy})
     html = to_xml(rows[0])
 
     # User-facing name and period; the ad-hoc one-click selection entry is gone.
@@ -701,9 +693,7 @@ def test_build_strategy_rows_marks_global_loading_indicator(monkeypatch) -> None
         lambda name: pl.DataFrame(),
     )
 
-    rows = strategy_page._build_strategy_rows(
-        {"LightGBM1DStrategy": LightGBM1DStrategy}
-    )
+    rows = strategy_page._build_strategy_rows({"LightGBM1DStrategy": LightGBM1DStrategy})
     html = to_xml(rows[0])
 
     assert 'hx-indicator="#global-loading"' in html
@@ -741,9 +731,7 @@ def test_filter_universe_market_cap_trim_draws_random_sample(monkeypatch):
     assets = lightgbm_1d._filter_universe(
         panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
     )
-    again = lightgbm_1d._filter_universe(
-        panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
-    )
+    again = lightgbm_1d._filter_universe(panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0)
 
     assert len(assets) == 3
     # 同一日期重复调用必须得到同一批股票
@@ -766,12 +754,8 @@ def test_filter_universe_membership_is_stable_across_rebalance_dates(monkeypatch
     )
     dates = sorted(panel["date"].unique().to_list())
 
-    first = lightgbm_1d._filter_universe(
-        panel, dates[0], 5, mode="market_cap_trim", trim_pct=0.0
-    )
-    last = lightgbm_1d._filter_universe(
-        panel, dates[-1], 5, mode="market_cap_trim", trim_pct=0.0
-    )
+    first = lightgbm_1d._filter_universe(panel, dates[0], 5, mode="market_cap_trim", trim_pct=0.0)
+    last = lightgbm_1d._filter_universe(panel, dates[-1], 5, mode="market_cap_trim", trim_pct=0.0)
 
     assert len(first) == 5
     assert first == last
@@ -904,16 +888,34 @@ def _weekdays(start: dt.date, count: int) -> list[dt.date]:
 
 
 def test_replay_panel_builds_follow_rebalance_grid(monkeypatch) -> None:
-    """面板按 universe_rebalance_days 刷新，回放序列与回测一致。"""
+    """选股池按 universe_rebalance_days 刷新，回放序列与回测一致。"""
     days = _weekdays(dt.date(2024, 1, 1), 40)
     strategy = _stub_strategy(monkeypatch, days, universe_rebalance_days=5)
 
     builds = strategy._replay_panel_builds(days[0], days[-1])
 
-    # 首个 bar 的信号日是前一个交易日；窗口为 [信号日, 信号日+5]，
-    # 因此下一次重建发生在信号日越过窗口的那一根 bar（滞后一根 → 每 6 个 bar）
+    # 收盘决策（cheat_on_close / 队列代理）读到的是当日完整日线；窗口为
+    # [信号日, 信号日+5]，因此下一次重建发生在信号日越过窗口的那一根 bar。
     assert builds[0][0] == days[0]
     assert [b[0] for b in builds][:3] == [days[0], days[6], days[12]]
+
+
+def test_replay_signal_date_follows_the_resolved_execution_plan(monkeypatch) -> None:
+    """显式 next_open（队列代理）在收盘重放；未排队 09:30 才看上一交易日。"""
+    from types import SimpleNamespace as _NS
+
+    days = _weekdays(dt.date(2024, 1, 1), 40)
+    strategy = _stub_strategy(monkeypatch, days, fill_mode="next_open")
+
+    # 回测里策略默认配置总带 fill_mode → 计划显式排队 → 代理把 bar 推到收盘。
+    assert strategy.execution.mode == "next_open"
+    assert strategy.execution.queued is True
+    assert strategy._backtest_signal_date(days[5]) == days[5]
+
+    strategy.execution = _NS(mode="next_open", queued=False, explicit=False)
+    assert strategy._backtest_signal_date(days[5]) == days[4]
+    builds = strategy._replay_panel_builds(days[2], days[-1])
+    assert [b[0] for b in builds][:3] == [days[1], days[7], days[13]]
 
 
 def test_replay_context_finds_panel_and_refit(monkeypatch) -> None:
@@ -927,10 +929,10 @@ def test_replay_context_finds_panel_and_refit(monkeypatch) -> None:
     )
 
     assert target_build == days[6]  # 该信号日正是第 2 个面板窗口的构建日
-    # retrain_days=2 → 在 bar 1,3,5,7... 重训；目标信号日最近的一次重训在 days[5]
-    # （该 bar 的信号日），它落在第 1 个面板窗口里
-    assert refit_signal == days[5]
-    assert refit_build == days[0]
+    # retrain_days=2 → 在 bar 0,2,4,6... 重训；收盘决策的信号日就是 bar 日，
+    # 因此目标信号日当天正好重训一次，用的是当次构建的面板。
+    assert refit_signal == days[6]
+    assert refit_build == days[6]
 
 
 def test_replay_retrain_defers_until_realized_labels(monkeypatch) -> None:
@@ -1407,3 +1409,30 @@ def test_training_target_frozen_three_label_oracle(monkeypatch) -> None:
             for index in range(9)
             if (asset, index) not in ineligible
         }
+
+
+def test_panel_identity_is_memoized_until_a_fingerprint_changes(monkeypatch) -> None:
+    """每天重建面板都会查身份，但不得每天重复扫描全部因子版本。"""
+    from quantide.strategies.example import _ml_support
+
+    days = _weekdays(dt.date(2024, 1, 1), 10)
+    strategy = _stub_strategy(monkeypatch, days)
+    calls: list[str] = []
+    real = _ml_support.factor_version
+
+    def counted(name: str) -> str:
+        calls.append(name)
+        return real(name)
+
+    monkeypatch.setattr(_ml_support, "factor_version", counted)
+    monkeypatch.setattr(_ml_support, "_bars_fingerprint", lambda: ("bars", 1))
+    first = _ml_support._panel_identity(strategy)
+    lookups = len(calls)
+    assert lookups > 0
+
+    assert _ml_support._panel_identity(strategy) == first
+    assert len(calls) == lookups, "same data and features must reuse the versions"
+
+    monkeypatch.setattr(_ml_support, "_bars_fingerprint", lambda: ("bars", 2))
+    assert _ml_support._panel_identity(strategy) != first
+    assert len(calls) > lookups, "a new bars fingerprint must re-read the versions"

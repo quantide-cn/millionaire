@@ -17,7 +17,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import polars as pl
@@ -47,6 +47,13 @@ from quantide.strategies.example._ml_labels import (
     compute_future_close_return_labels,
 )
 from quantide.strategies.example._ml_listing import _apply_listing_eligibility
+from quantide.strategies.example._ml_observability import (
+    clear_last_provenance,
+    take_last_provenance,
+)
+from quantide.strategies.example._ml_observability import (
+    fit_ml_model_with_provenance as _fit_ml_model_with_provenance,
+)
 from quantide.strategies.example._ml_signals import (
     describe_kline_pattern as _describe_kline_pattern,
 )
@@ -309,6 +316,8 @@ def _pipeline_version(source_file: str | Path | None = None) -> str:
                 "_ml_rebalance.py",
                 "_ml_labels.py",
                 "_ml_listing.py",
+                "_ml_observability.py",
+                "_ml_panel.py",
                 "_ml_universe.py",
             )
         ),
@@ -452,6 +461,7 @@ def _retrain_replay_model(
             level="WARNING",
         )
         return
+    clear_last_provenance()
     try:
         model, engine = _fit_ml_model(
             training_df,
@@ -468,6 +478,7 @@ def _retrain_replay_model(
         self._model_pending = self._model is None
         self.log(f"训练样本不足：{exc}；跳过 {signal_date} 调仓", level="WARNING")
         return
+    self._model_provenance = take_last_provenance()
     if model is None:
         self._model_pending = self._model is None
         self.log(f"训练样本不足：模型未就绪；跳过 {signal_date} 调仓", level="WARNING")
@@ -485,15 +496,36 @@ def _retrain_replay_model(
 
 
 def _panel_identity(strategy: Any) -> tuple[Any, ...]:
-    """Identify the catalog and exact factor versions used to build a panel."""
+    """Identify the catalog and exact factor versions used to build a panel.
+
+    ``factor_version`` re-reads each factor's plugin record, and a backtest asks
+    for this identity once per session.  The result only depends on the bar/pit
+    fingerprints and the feature list, so it is memoized per strategy instance
+    and recomputed whenever either fingerprint (or the feature list) changes.
+    """
+    bars, pit = _bars_fingerprint(), _pit_fingerprint()
     features = strategy.selected_features or all_factor_ids(strategy.bar_interval)
-    return (
+    memo = getattr(strategy, "_panel_identity_memo", None)
+    if memo is not None and memo[:4] == (strategy.bar_interval, tuple(features), bars, pit):
+        return cast("tuple[Any, ...]", memo[4])
+    identity = (
         catalog_version(),
         strategy.bar_interval,
         tuple((name, factor_version(name)) for name in features),
-        _bars_fingerprint(),
-        _pit_fingerprint(),
+        bars,
+        pit,
     )
+    try:
+        strategy._panel_identity_memo = (
+            strategy.bar_interval,
+            tuple(features),
+            bars,
+            pit,
+            identity,
+        )
+    except AttributeError:  # pragma: no cover - exotic strategy objects
+        pass
+    return identity
 
 
 def _bars_fingerprint() -> tuple[object, ...]:
@@ -517,10 +549,12 @@ def _bars_fingerprint() -> tuple[object, ...]:
 
 
 #: 因子面板缓存（键：选池规格 + 因子集 + 信号日 + 持仓 + 数据指纹）。
-#: 只保留最近 2 个面板：单个面板约 2000 只 × 80 天 × 45 列 ≈ 55MB，
-#: 上限 2 份把常驻内存压在 ~110MB。命中场景：同一进程内重复回测、
+#: 值为 ``_ml_panel.PanelCacheEntry``：面板本身 + 它构建时对应选股池窗口，
+#: 这样恢复面板时不会把某个窗口的选股池错配给另一个信号日。
+#: 只保留最近 4 个面板：单个面板约 2000 只 × 80 天 × 45 列 ≈ 55MB，
+#: 上限 4 份把常驻内存压在 ~220MB。命中场景：同一进程内重复回测、
 #: 以及归因回放反复请求同一面板。
-_PANEL_CACHE: dict[tuple[Any, ...], pl.DataFrame] = {}
+_PANEL_CACHE: dict[tuple[Any, ...], Any] = {}
 _PANEL_CACHE_MAX = 4
 
 #: 未来收盘收益标签缓存（键：面板键 + 训练历史范围 + 标签前瞻期）。
@@ -655,18 +689,17 @@ def _fit_ml_model(
     Returns:
         tuple: (模型, 引擎名)。
     """
-    z_cols, valid_train = _training_feature_panel(
-        feature_cols, label_cache_key, hist_df, horizon, train_window, label_kind
+    model, engine, _provenance = _fit_ml_model_with_provenance(
+        hist_df,
+        train_window=train_window,
+        horizon=horizon,
+        use_lightgbm=use_lightgbm,
+        feature_cols=feature_cols,
+        label_cache_key=label_cache_key,
+        label_kind=label_kind,
+        seed=seed,
     )
-
-    x_train = valid_train.select(z_cols).fill_null(0.0).fill_nan(0.0).to_numpy().astype(np.float64)
-    y_train = valid_train["label_y"].fill_null(0.0).fill_nan(0.0).to_numpy().astype(np.float64)
-
-    if use_lightgbm and _HAS_LIGHTGBM and len(x_train) >= 30:
-        return _fit_lightgbm(x_train, y_train, seed=seed), "LightGBM"
-    if len(x_train) >= 8:
-        return _fit_ridge(x_train, y_train), "Prior-Ridge"
-    return None, "Prior-Ridge"
+    return model, engine
 
 
 def _score_cross_section(

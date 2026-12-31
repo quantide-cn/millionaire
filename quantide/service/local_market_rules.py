@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,30 @@ def security_lifespans(
                 _optional_date(row.get("delist_date")),
             )
     return lifespans
+
+
+def gap_in_listed_window(
+    gap: Any,
+    lifespans: dict[str, tuple[dt.date | None, dt.date | None]],
+    start: dt.date = dt.date.min,
+    end: dt.date = dt.date.max,
+) -> bool:
+    """Use the same listed interval as coverage. Missing metadata never clears a gap."""
+    listed, delisted = lifespans.get(gap.asset, (None, None))
+    first = max(start, gap.start, listed or dt.date.min)
+    return first <= min(end, gap.end) and (delisted is None or first < delisted)
+
+
+def listed_daily_gaps(records: Iterable[Any]) -> Iterator[Any]:
+    """Ignore out-of-lifetime adjustment rows without rewriting historical evidence."""
+    from quantide.data.models.stocks import stock_list
+
+    lifespans = security_lifespans(stock_list.data)
+    for record in records:
+        if record.dataset != "daily_bars" or not record.asset:
+            continue
+        if record.reason_code != "missing_adj_factor" or gap_in_listed_window(record, lifespans):
+            yield record
 
 
 def active_sessions_for_asset(
@@ -166,14 +190,27 @@ def _read_parquet_suspensions(path: Path) -> list[pl.DataFrame]:
     ]
 
 
+def _read_minute_json_suspensions(path: Path) -> list[dict[str, Any]]:
+    from quantide.service.minute_gaps import read_minute_suspension_manifest
+
+    try:
+        manifest = read_minute_suspension_manifest(path, raise_on_corrupt=True)
+    except ValueError as exc:
+        raise LocalMarketIncomplete(str(exc)) from exc
+    return [
+        {"date": as_date(raw_day), "asset": asset}
+        for asset, dates in manifest.items()
+        for raw_day in dates
+    ]
+
+
 def read_store_suspensions(data_dir: Path) -> pl.DataFrame:
     """Read optional explicit suspension tables/manifests without swallowing corruption."""
     frames: list[pl.DataFrame] = []
     for name in ("suspensions.parquet", "suspend.parquet"):
         frames.extend(_read_parquet_suspensions(data_dir / name))
-    json_rows: list[dict[str, Any]] = []
-    for rel in ("bars/daily.suspensions.json", "bars/minute30.suspensions.json"):
-        json_rows.extend(_read_json_suspensions(data_dir / rel))
+    json_rows = _read_json_suspensions(data_dir / "bars/daily.suspensions.json")
+    json_rows.extend(_read_minute_json_suspensions(data_dir / "bars/minute30.suspensions.json"))
     if json_rows:
         frames.append(
             pl.DataFrame(json_rows).with_columns(
@@ -510,13 +547,29 @@ def covered_daily_universe(
     aux_window_only: bool = False,
 ) -> tuple[str, ...]:
     """Select every asset covering its listed, non-suspended sessions inside ``expected``."""
+    if not expected:
+        return ()
     candidates, grouped = _daily_candidates(typed, expected, explicit_suspensions)
     lifespans = security_lifespans(security_list)
+    blocked_assets: set[str] = set()
+    try:
+        from quantide.service.data_gaps import DataGapStore
+
+        blocked_assets = {
+            record.asset
+            for record in DataGapStore().active()
+            if record.dataset == "daily_bars"
+            and record.asset
+            and gap_in_listed_window(record, lifespans, expected[0], expected[-1])
+        }
+    except Exception:
+        blocked_assets = set()
     explicit_set = set(explicit_suspensions)
     susp_keys = set(flagged) | explicit_set
     return tuple(
         asset
         for asset in candidates
+        if asset not in blocked_assets
         if _is_daily_candidate_kept(
             asset,
             grouped.get(asset),

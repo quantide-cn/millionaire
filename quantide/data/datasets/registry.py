@@ -15,11 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
-
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import write_json
+from quantide.core.kernel_lock import acquire_persistent_lock
 from quantide.data.datasets.ports import (
     DatasetCapability,
     DatasetRequest,
@@ -31,6 +30,8 @@ from quantide.data.datasets.schema import DatasetId, normalize_market
 PROVIDER_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 REGISTRY_SCHEMA_VERSION = "1.0"
 REGISTRY_NAME = "registry.json"
+#: Current-fingerprint statuses that may be enabled and synced.
+USABLE_STATUSES = frozenset({"PASS", "ACCEPTED"})
 
 
 class ProviderRegistryError(ValueError):
@@ -54,9 +55,11 @@ class ProviderRecord:
     capabilities: tuple[DatasetCapability, ...] = ()
     sample_digest: str = ""
     source_path: str = ""
+    accepted_differences: dict[str, Any] | None = None
+    st_verified: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "provider_id": self.provider_id,
             "version": self.version,
             "source_hash": self.source_hash,
@@ -67,9 +70,12 @@ class ProviderRecord:
             "status": self.status,
             "checked_at": self.checked_at,
             "capabilities": [capability_payload(capability) for capability in self.capabilities],
+            "st_verified": self.st_verified,
         }
         if self.source_path:
             payload["source_path"] = self.source_path
+        if self.accepted_differences is not None:
+            payload["accepted_differences"] = dict(self.accepted_differences)
         return payload
 
 
@@ -208,6 +214,9 @@ def _parse_record(key: str, entry: dict[str, Any], target: Path) -> ProviderReco
     caps_raw = entry["capabilities"] if "capabilities" in entry else None
     if "capabilities" in entry and caps_raw is None:
         raise _registry_error(target, "capabilities 必须是数组")
+    accepted = entry.get("accepted_differences")
+    if accepted is not None and not isinstance(accepted, dict):
+        raise _registry_error(target, "accepted_differences 必须是 JSON 对象")
     return ProviderRecord(
         provider_id=provider_id,
         version=_opt_str(entry, "version", target),
@@ -220,6 +229,8 @@ def _parse_record(key: str, entry: dict[str, Any], target: Path) -> ProviderReco
         checked_at=_opt_str(entry, "checked_at", target),
         capabilities=_parse_capabilities(caps_raw, target),
         source_path=source_path,
+        accepted_differences=accepted,
+        st_verified=bool(entry.get("st_verified")),
     )
 
 
@@ -357,7 +368,7 @@ def _persist_record(
         if expect_current_sample
         else None
     )
-    with FileLock(str(_lock_path(target))):
+    with acquire_persistent_lock(_lock_path(target)):
         _guard_source_under_lock(source_path, record.source_hash)
         _guard_sample_under_lock(expected_sample)
         state = load_registry(target)
@@ -387,6 +398,8 @@ def record_check(
     expect_current_sample: bool = False,
     path: Path | None = None,
     now: dt.datetime | None = None,
+    accepted_differences: dict[str, Any] | None = None,
+    st_verified: bool = False,
 ) -> ProviderRecord:
     """Persist a wind-tunnel verdict, with the evidence re-checked under the lock.
 
@@ -394,26 +407,45 @@ def record_check(
     the registry transaction lock is held, so a source edit between the tunnel
     run and this write cannot be recorded as evidence for the new bytes.
     ``expect_current_sample`` does the same for the verified sample digest and
-    checker version.
+    checker version.  ``accepted_differences`` is only written by the explicit
+    human acceptance entry, bound to ``fingerprint``.
     """
-    resolved_source = Path(source_path).expanduser().resolve() if source_path is not None else None
-    record = ProviderRecord(
-        provider_id=provider_id,
-        version=version,
-        source_hash=source_hash,
-        sample_version=sample_version,
-        sample_digest=sample_digest,
-        checker_version=checker_version,
-        fingerprint=fingerprint,
-        status=status,
-        checked_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
-        capabilities=capabilities,
-        source_path=str(resolved_source) if resolved_source is not None else "",
+    return _store_record(
+        path,
+        ProviderRecord(
+            provider_id=provider_id,
+            version=version,
+            source_hash=source_hash,
+            sample_version=sample_version,
+            sample_digest=sample_digest,
+            checker_version=checker_version,
+            fingerprint=fingerprint,
+            status=status,
+            checked_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
+            capabilities=capabilities,
+            source_path=(
+                str(Path(source_path).expanduser().resolve()) if source_path is not None else ""
+            ),
+            accepted_differences=(
+                dict(accepted_differences) if accepted_differences is not None else None
+            ),
+            st_verified=st_verified,
+        ),
+        expect_current_sample=expect_current_sample,
     )
+
+
+def _store_record(
+    path: Path | None,
+    record: ProviderRecord,
+    *,
+    expect_current_sample: bool,
+) -> ProviderRecord:
+    """Persist a fully built record under the lock and return it."""
     _persist_record(
         path,
         record,
-        source_path=resolved_source,
+        source_path=Path(record.source_path) if record.source_path else None,
         expect_current_sample=expect_current_sample,
     )
     return record
@@ -434,14 +466,15 @@ def enable_provider(
     target.parent.mkdir(parents=True, exist_ok=True)
     key = enable_key(dataset, market, interval)
     stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
-    with FileLock(str(_lock_path(target))):
+    with acquire_persistent_lock(_lock_path(target)):
         state = load_registry(target)
         record = state.providers.get(provider_id)
         if record is None:
             raise ProviderRegistryError(f"Provider {provider_id} 尚未注册")
-        if record.status != "PASS":
+        if record.status not in USABLE_STATUSES:
             raise ProviderRegistryError(
-                f"Provider {provider_id} 的当前风洞状态为 {record.status}，只有 PASS 可启用"
+                f"Provider {provider_id} 的当前风洞状态为 {record.status}，"
+                "只有 PASS 或已接受轻微差异（ACCEPTED）可启用"
             )
         if expected_fingerprint is not None and record.fingerprint != expected_fingerprint:
             raise ProviderRegistryError(

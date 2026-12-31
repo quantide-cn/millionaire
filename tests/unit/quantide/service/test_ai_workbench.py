@@ -102,11 +102,11 @@ def test_every_profile_exposes_only_its_own_tool_set():
         "save_preset_and_run_ablation",
     }
     assert names["data_provider"] == {
+        "read_user_source_url",
+        "install_provider_dependencies",
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
-        "enable_provider",
-        "sync_provider_sample",
     }
     assert names["strategy"] == {
         "write_strategy_plugin",
@@ -119,9 +119,10 @@ def test_no_profile_offers_a_shell_or_arbitrary_url_tool():
     for profile in PROFILES.values():
         for item in profile.schemas:
             name = item["function"]["name"]
-            assert "shell" not in name and "url" not in name and "command" not in name
             properties = item["function"]["parameters"].get("properties", {})
-            assert "url" not in properties and "path" not in properties
+            assert "url" not in properties or name == "read_user_source_url"
+            assert "path" not in properties
+            assert "shell" not in name and "command" not in name
 
 
 def test_profile_for_unknown_kind_is_refused():
@@ -148,6 +149,8 @@ def test_provider_prompt_only_names_variables_never_values(studio_db, monkeypatc
     system = seen["body"]["messages"][0]["content"]
     assert "数据源接入助手" in system
     assert "env_requirements" in system
+    assert "read_user_source_url" in system and "install_provider_dependencies" in system
+    assert "会话页面会先请用户确认" in system
     assert "sk-workbench-secret-4321" not in json.dumps(seen["body"])
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
     assert tool_names == set(PROFILES["data_provider"].handlers)
@@ -170,6 +173,10 @@ def test_strategy_session_uses_the_strategy_tool_set(studio_db, monkeypatch):
     system = seen["body"]["messages"][0]["content"]
     assert "策略编写助手" in system
     assert "include_forming_bar=False" in system
+    assert 'bars["close"]' in system and "self.positions.get(asset)" in system
+    assert 'bars["close"].to_list()' in system and "S2.smoke.details" in system
+    assert "position.shares" in system and "position.avail" in system
+    assert "await self.buy(" in system and "await self.sell(" in system
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
     assert tool_names == set(PROFILES["strategy"].handlers)
 
@@ -232,7 +239,6 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
                 "diagnostics": [],
             },
             {"ok": True, "registered": True, "provider_id": "ai_st", "status": "PASS"},
-            {"ok": True, "provider_id": "ai_st", "rows_written": 42, "allowed": ["st_status|SH"]},
         ]
     )
     monkeypatch.setattr(ai_agent, "_execute", executor)
@@ -240,8 +246,7 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
         _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
         _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
         _tool_response([("register_provider", {"provider_id": "ai_st"})]),
-        _tool_response([("sync_provider_sample", {"provider_id": "ai_st"})]),
-        _text_response("数据源已接入并通过风洞。"),
+        _text_response("数据源已注册，等待选择立即接入或稍后切换。"),
     ]
     transport = httpx.MockTransport(lambda request: responses.pop(0))
     register_transport(session_id, transport)
@@ -252,12 +257,15 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
 
     assert result["status"] == "completed"
     stages = [card["stage"] for card in result["cards"]]
-    assert stages == ["understand", "generate", "wind_tunnel", "register", "sync"]
+    assert stages == ["understand", "generate", "wind_tunnel", "register"]
     wind = next(card for card in result["cards"] if card["stage"] == "wind_tunnel")
     assert wind["fingerprint"] == "fp-abc"
     assert wind["status_text"] == "PASS"
-    sync = next(card for card in result["cards"] if card["stage"] == "sync")
-    assert sync["rows_written"] == 42
+    assert [name for name, _ in executor.calls] == [
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+        "register_provider",
+    ]
 
 
 def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkeypatch):
@@ -290,6 +298,23 @@ def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkey
     assert [name for name, _ in executor.calls] == ["write_provider_plugin"]
     tool_messages = [row for row in list_messages(session_id) if row.get("role") == "tool"]
     assert any("smoke_check_failed" in str(row.get("content") or "") for row in tool_messages)
+
+
+def test_strategy_round_explains_missing_sample_without_rewriting(studio_db, monkeypatch):
+    session_id = _session("strategy")
+    message = "该区间的离线样本未完整覆盖 999999.SZ。"
+    executor = _Scripted([
+        {"status": "INCONCLUSIVE", "diagnostics": [{"code": "S2.smoke", "message": message}]}
+    ])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    response = _tool_response([("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})])
+    register_transport(session_id, httpx.MockTransport(lambda request: response))
+    try:
+        result = run_agent_round(session_id, "验证现有策略", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert message in result["content"]
+    assert [name for name, _ in executor.calls] == ["run_strategy_wind_tunnel"]
 
 
 def test_strategy_session_does_not_run_a_factor_followup(studio_db, monkeypatch):
@@ -357,3 +382,332 @@ def test_cancel_stops_a_provider_round_before_the_next_tool(studio_db, monkeypat
 
     assert result["status"] == "cancelled"
     assert get_session(session_id)["status"] == "cancelled"
+
+
+def test_tencent_demo_request_is_not_a_history_plugin(studio_db, monkeypatch):
+    from quantide.service.ai_studio_store import append_message
+    from quantide.data.datasets.schema import SCHEMAS
+
+    session_id = _session("data_provider")
+    executor = _Scripted([{"ok": True}])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    monkeypatch.setattr(
+        ai_agent.AIChatClient, "chat", lambda *a, **kw: pytest.fail("model request")
+    )
+    for prompt in [
+        "现在使用的腾讯数据源会在30天后关闭，请复制成为自己的数据源",
+        "这是 millionaire 的限制，腾讯数据源只是试用，服务仍然有效",
+        "请根据上一次风洞失败的 first_difference 和诊断，继续修复当前因子",
+    ]:
+        result = run_agent_round(session_id, prompt, _config())
+        assert result["status"] == "completed"
+        assert (
+            "实时行情源会话" in result["content"] and "对照历史日线" in result["content"]
+        )
+    assert not executor.calls and not list((studio_db / "providers").glob("*.py"))
+    append_message(session_id, "user", "改为接入本地历史日线 CSV")
+    from quantide.service.ai_provider_context import realtime_request
+
+    assert not realtime_request(list_messages(session_id))
+    prompt = PROFILES["data_provider"].prompt
+    assert "assets=()" in prompt and 'interval="30m"' in prompt and "600000.SH" in prompt
+    for name, schema in SCHEMAS.items():
+        assert name in prompt and all(field in prompt for field in schema.required_columns())
+
+
+def test_provider_zero_evidence_stops_without_rewriting(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted([{"status": "INCONCLUSIVE", "coverage": {"rows_compared": 0}}])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    response = _tool_response([("run_provider_wind_tunnel", {"provider_id": "local_daily"})])
+    register_transport(session_id, httpx.MockTransport(lambda request: response))
+    try:
+        result = run_agent_round(session_id, "检查我的历史日线", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert len(executor.calls) == 1 and result["status"] == "failed"
+    assert "没有可比的历史样本" in result["content"] and "因子" not in result["content"]
+
+
+def test_provider_worker_failure_enters_repair_then_passes(studio_db, monkeypatch):
+    """A crash/load error in the provider tunnel is diagnosable and repairable."""
+    session_id = _session("data_provider")
+    script = [
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash1",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": False,
+            "code": "worker_failed",
+            "message": "worker exited without a result; stderr: native abort",
+        },
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash2",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": True,
+            "status": "PASS",
+            "provider_id": "ai_st",
+            "fingerprint": "fp-ok",
+            "diagnostics": [],
+        },
+    ]
+    executor = _Scripted(script)
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "edge"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "fixed"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("数据源已通过风洞。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    wind_names = [name for name, _ in executor.calls if name == "run_provider_wind_tunnel"]
+    assert len(wind_names) == 2
+    cards = latest_assistant_cards(session_id)
+    repair = [card for card in cards if card.get("stage") == "repair"]
+    assert len(repair) == 1
+    assert "worker exited without a result" in repair[0]["message"]
+    assert "native abort" in repair[0]["message"]
+    tool_rows = [row for row in list_messages(session_id) if row.get("role") == "tool"]
+    assert any("native abort" in str(row.get("content") or "") for row in tool_rows)
+
+
+def test_provider_environment_blocker_stops_without_spending_repair(studio_db, monkeypatch):
+    """A missing credential is not a code defect, so no repair round is consumed."""
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {"ok": False, "code": "missing_env", "missing_env": ["MY_TOKEN"]},
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("不应继续。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "awaiting_input"
+    assert "不消耗自动修复轮次" in result["content"]
+    assert "/system/datasource/?secret_names=MY_TOKEN#provider-secrets" in result["content"]
+    assert "插件文件" not in result["content"] and "worker" not in result["content"]
+    assert [name for name, _ in executor.calls] == [
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+    ]
+    cards = latest_assistant_cards(session_id)
+    assert not any(card.get("stage") == "repair" for card in cards)
+
+
+def test_provider_repeated_crashes_stop_at_repair_limit(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": False,
+                "code": "worker_failed",
+                "message": "worker exited without a result (signal SIGABRT (-6))",
+            },
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        *[
+            _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})])
+            for _ in range(6)
+        ],
+        _text_response("should not be reached"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "failed"
+    assert "连续 3 轮未通过" in result["content"]
+    assert [name for name, _ in executor.calls].count("run_provider_wind_tunnel") == 3
+    repair_cards = [
+        card for card in latest_assistant_cards(session_id) if card.get("stage") == "repair"
+    ]
+    assert len(repair_cards) == 3
+    assert all("SIGABRT" in str(card.get("message") or "") for card in repair_cards)
+
+
+def test_provider_prompt_requires_sequential_requests_with_fallback():
+    prompt = PROFILES["data_provider"].prompt
+    assert "顺序请求" in prompt
+    assert "轻度重试" in prompt
+    assert "避免盲目并发" in prompt
+    assert "其他可用接口" in prompt
+    for vendor in ("AkShare", "akshare", "新浪", "Tencent", "AxData"):
+        assert vendor not in prompt
+
+
+def test_quote_prompt_prefers_exact_amount_field():
+    prompt = PROFILES["quote_provider"].prompt
+    assert "成交额" in prompt and "amount" in prompt
+    assert "0.01 千元" in prompt
+    assert "精确" in prompt
+    for vendor in ("AkShare", "akshare", "新浪", "Tencent", "AxData"):
+        assert vendor not in prompt
+
+
+def test_append_repair_cards_tolerates_result_without_diagnostics():
+    from quantide.service.ai_progress import append_repair_cards
+
+    cards: list[dict[str, Any]] = []
+    append_repair_cards(cards, {"ok": False, "code": "worker_failed", "message": ""}, 1)
+    append_repair_cards(cards, {"ok": False}, 2)
+
+    assert [card["stage"] for card in cards] == ["repair", "repair"]
+    assert cards[0]["code"] == "worker_failed"
+    assert "worker_failed" in cards[0]["message"]
+    assert cards[1]["diagnostics"] == []
+    assert cards[1]["message"]
+
+
+def test_legacy_strategy_retries_resolve_original_stem(studio_db, monkeypatch):
+    from quantide.service.ai_studio_store import append_message, update_session
+    from quantide.service.ai_round_context import round_messages
+    key = _session("strategy")
+    stem = "weekly_dual_ma_strategy_v3"
+    name = "WeeklyDualMaStrategyV3"
+    monkeypatch.setattr("quantide.config.settings.get_strategy_dir",lambda:str(studio_db))
+    (studio_db / f"{stem}.py").write_text("# original-version", encoding="utf-8")
+    append_message(key,"assistant","failed",step_cards=[
+        {"stage":"generate","strategy_id":stem,"smoke_check":{"class_name":name}},
+        {"stage":"wind_tunnel","strategy_id":name,"status_text":"FAIL"}])
+    update_session(key,status="failed",active_factor_id=name)
+    system = round_messages(key,"继续")[0]["content"]
+    assert "original-version" in system and stem in system
+    assert PROFILES["strategy"].active_id({"strategy_id":name},{"strategy_id":stem}) == stem
+
+
+def test_provider_minor_difference_summarizes_without_consuming_repair_rounds(
+    studio_db, monkeypatch
+):
+    """minor_only FAIL lets the model summarize; a repeated tunnel is stopped."""
+    session_id = _session("data_provider")
+    summary = {
+        "diff_count": 3,
+        "rows_compared": 1000,
+        "diff_ratio": 0.003,
+        "fields": {"volume": {"count": 3, "max_abs_diff": 0.02, "max_rel_diff": 0.00002}},
+        "samples": [
+            {
+                "date": "2024-05-06",
+                "asset": "600519.SH",
+                "field": "volume",
+                "expected": 17349.69,
+                "got": 17349.71,
+            }
+        ],
+        "minor_only": True,
+    }
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": False,
+                "status": "FAIL",
+                "minor_only": True,
+                "provider_id": "ai_st",
+                "difference_summary": summary,
+                "first_difference": {"field": "volume"},
+                "diagnostics": [],
+            },
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("仅有轻微跨源取整差异，建议在页面确认接受。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    assert "轻微" in result["content"]
+    wind_calls = [name for name, _ in executor.calls if name == "run_provider_wind_tunnel"]
+    assert len(wind_calls) == 1
+    cards = latest_assistant_cards(session_id)
+    assert not any(card.get("stage") == "repair" for card in cards)
+    wind = next(card for card in cards if card.get("stage") == "wind_tunnel")
+    assert wind["minor_only"] is True
+    assert wind["difference_summary"]["diff_count"] == 3
+
+
+def test_provider_minor_difference_repeat_call_stops_without_loop(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    script = [
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash1",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": False,
+            "status": "FAIL",
+            "minor_only": True,
+            "provider_id": "ai_st",
+            "difference_summary": {"diff_count": 1, "rows_compared": 100, "minor_only": True},
+        },
+    ]
+    executor = _Scripted(script)
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("should not be reached"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "completed"
+    assert "停止重复校验" in result["content"]
+    assert [name for name, _ in executor.calls].count("run_provider_wind_tunnel") == 1

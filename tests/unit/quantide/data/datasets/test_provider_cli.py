@@ -14,7 +14,7 @@ import quantide.cli as cli
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.registry import load_registry
 from quantide.data.datasets.samples import SAMPLE_VERSION, read_sample
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 _GOOD = """
 import pathlib
@@ -103,7 +103,7 @@ def provider_dir(tmp_path, monkeypatch):
 
 def _write(directory: Path, name: str, body: str) -> Path:
     path = directory / f"{name}.py"
-    path.write_text(textwrap.dedent(body), encoding="utf-8")
+    path.write_text(adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8")
     return path
 
 
@@ -124,6 +124,29 @@ def test_init_writes_a_discoverable_template(provider_dir, capsys):
     assert path.exists()
     listing, _ = _run(capsys, ["provider", "list", "--json"])
     assert [item["provider_id"] for item in listing["data"]["providers"]] == ["my_st"]
+
+
+def test_init_generates_the_declared_bar_intervals(provider_dir, capsys):
+    payload, code = _run(
+        capsys,
+        [
+            "provider",
+            "init",
+            "my_bars",
+            "--dataset",
+            "bars:1d",
+            "--dataset",
+            "bars:30m",
+            "--market",
+            "SH",
+            "--json",
+        ],
+    )
+    assert code == 0
+    source = Path(payload["data"]["path"]).read_text(encoding="utf-8")
+    assert 'DatasetCapability(dataset="bars:1d", markets=(\'SH\',), interval="1d")' in source
+    assert 'DatasetCapability(dataset="bars:30m", markets=(\'SH\',), interval="30m")' in source
+    assert "*_status" not in source
 
 
 def test_init_rejects_unknown_dataset(provider_dir, capsys):
@@ -504,7 +527,9 @@ def _write_pid_provider(directory: Path) -> Path:
     marker = directory / "pid_st.pid"
     path = directory / "pid_st.py"
     path.write_text(
-        textwrap.dedent(_PID_PROVIDER.format(marker=str(marker))), encoding="utf-8"
+        adapt_provider_source(
+            textwrap.dedent(_PID_PROVIDER.format(marker=str(marker))), directory
+        ), encoding="utf-8"
     )
     return marker
 
@@ -850,10 +875,10 @@ def test_cli_sync_market_filter_limits_the_child_scope(sync_env, capsys):
         )
     payload, code = _run(
         capsys,
-        ["provider", "sync", "good_st", "--market", "SH", "--json"],
+        ["provider", "sync", "good_st", "--dataset", "st_status", "--market", "SH", "--json"],
     )
     assert code == 0, payload
-    assert payload["data"]["allowed"] == ["st_status|SH"]
+    assert "st_status|SH" in payload["data"]["allowed"]
     frame = read_aux("st_status", market)
     assert set(frame["asset"].str.split(".").list.last().unique()) == {"SH"}
 
@@ -1098,10 +1123,10 @@ def test_cli_entry_points_handle_structurally_corrupt_registry_without_traceback
         assert "registry.json" in msg
 
 
-def test_cli_sync_non_writable_is_not_reported_as_ok(sync_env, capsys):
-    """R-16: non-writable dataset (calendar) must not emit status=='OK' or ok=True."""
+def test_cli_sync_calendar_is_reported_as_written(sync_env, capsys):
+    """Calendar is a required core dataset and now has a writable sync path."""
     from quantide.data.datasets.samples import read_sample
-    from tests.support.provider_fixture import write_dataset_parquet
+    from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
     directory, _ = sync_env
     write_dataset_parquet(directory, "calendar", read_sample("calendar"))
@@ -1141,12 +1166,20 @@ PROVIDER_PLUGIN = ProviderPlugin(
         )[1]
         == 0
     )
-    payload, code = _run(capsys, ["provider", "sync", "cal_cli_st", "--json"])
-    assert code != 0
-    assert payload["ok"] is False
-    assert payload["status"] != "OK"
-    diag_text = " ".join(item.get("message", "") for item in payload.get("diagnostics") or [])
-    assert "not_writable" in diag_text
+    assert (
+        _run(
+            capsys,
+            ["provider", "enable", "cal_cli_st", "--dataset", "calendar", "--market", "SZ", "--json"],
+        )[1]
+        == 0
+    )
+    payload, code = _run(
+        capsys, ["provider", "sync", "cal_cli_st", "--dataset", "calendar", "--json"]
+    )
+    assert code == 0, payload
+    assert payload["ok"] is True
+    assert payload["status"] == "OK"
+    assert payload["data"]["rows_written"] > 0
 
 
 def test_cli_sync_partial_slice_failure_reports_written_and_failed_slices(

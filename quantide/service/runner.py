@@ -11,10 +11,15 @@ import polars as pl
 from loguru import logger
 
 from quantide.config.settings import get_cheat_on_close_lead_minutes
+from quantide.core import order_execution
 from quantide.core.enums import FrameType
-from quantide.core.errors import NoDataForMatch, RiskStrategyNotBacktestable
+from quantide.core.errors import (
+    MarketLimitRejection,
+    NoDataForMatch,
+    RiskStrategyNotBacktestable,
+    TradingHaltedError,
+)
 from quantide.core.intervals import normalize_interval
-from quantide.core.order_execution import BROKER_ORDER_METHODS
 from quantide.core.ports import ClockPort
 from quantide.core.ports.broker import ExecutionResult
 from quantide.core.runtime.clock_bridge import BacktestClockAdapter
@@ -24,6 +29,7 @@ from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.minute_bars import minute_bars
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
+from quantide.service.backtest_fill_prices import missing_daily_quote
 from quantide.service.backtest_logs import record_backtest_log
 from quantide.service.backtest_params import resolve_fee_config
 from quantide.service.metrics import metrics
@@ -44,14 +50,25 @@ async def _await_overlay(result: Any) -> None:
 class _BacktestNextOpenBrokerProxy:
     """Queue host strategy orders until the following daily bar opens."""
 
-    _ORDER_METHODS = BROKER_ORDER_METHODS
+    _ORDER_METHODS = order_execution.BROKER_ORDER_METHODS
 
-    def __init__(self, broker: BacktestBroker, mark_next_open: bool = False) -> None:
+    def __init__(
+        self,
+        broker: BacktestBroker,
+        mark_next_open: bool = False,
+        *,
+        fill_at_open: bool | None = None,
+    ) -> None:
         self._broker = broker
+        #: Minute (30m) runs mark the order as a next-open fill.
         self._mark_next_open = mark_next_open
+        # A missing session is fatal; a single unquoted asset is not tradable.
+        self._fill_at_open = mark_next_open if fill_at_open is None else fill_at_open
         self.pending: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     def __getattr__(self, item: str) -> Any:
+        if item == "positions" and self._fill_at_open and not self._mark_next_open:
+            return order_execution.next_session_positions(self._broker.positions)
         return getattr(self._broker, item)
 
     def __getattribute__(self, item: str) -> Any:
@@ -63,6 +80,13 @@ class _BacktestNextOpenBrokerProxy:
 
             return queued
         return object.__getattribute__(self, item)
+
+    def _missing_quote_reason(self, asset: str, day: datetime.date) -> str:
+        if self._mark_next_open:
+            return "30m next_open 目标桶缺失"
+        if self._fill_at_open and missing_daily_quote(self._broker, asset, day):
+            return "当日无个股报价，请检查该股行情或停牌记录"
+        return ""
 
     async def flush(
         self,
@@ -81,27 +105,29 @@ class _BacktestNextOpenBrokerProxy:
         pending = list(self.pending)
         self.pending.clear()
         for method_name, args, kwargs in pending:
-            call_kwargs = dict(kwargs)
-            call_kwargs["order_time"] = order_time
-            # The minute feed uses this marker to distinguish a completed-bar
-            # signal fill (close) from the following bar's open fill.
-            if object.__getattribute__(self, "_mark_next_open"):
+            args, call_kwargs = order_execution.stamp_submit_time(args, kwargs, order_time)
+            # Price and mark the holding at the open, never at the later close.
+            if object.__getattribute__(self, "_fill_at_open"):
                 call_kwargs["fill_timing"] = "next_open"
             if match_time is not None and match_time != order_time:
                 call_kwargs["match_time"] = match_time
             try:
                 await getattr(self._broker, method_name)(*args, **call_kwargs)
-            except NoDataForMatch:
-                # A 30m next-open order whose target bucket has no valid open is
-                # a non-fill, not a replay-stopping error.  It must not be
-                # matched from an earlier bucket or another period, so the order
-                # is dropped and the run continues.
-                if not object.__getattribute__(self, "_mark_next_open"):
+            except MarketLimitRejection:
+                # Matching already logged the refusal and persisted a rejected order.
+                # Only this order failed; keep processing the rest of the opening batch.
+                continue
+            except TradingHaltedError as exc:
+                self._broker._log(
+                    "WARNING", f"{exc.security} 暂停交易，跳过该笔委托", dt=order_time
+                )
+            except NoDataForMatch as exc:
+                asset = str(exc.args[0])
+                reason = self._missing_quote_reason(asset, order_time.date())
+                if not reason:
                     raise
                 self._broker._log(
-                    "WARNING",
-                    f"30m next_open 目标桶缺失，放弃该笔委托: {method_name}",
-                    dt=order_time,
+                    "WARNING", f"{asset} {reason}，放弃该笔委托: {method_name}", dt=order_time
                 )
 
 
@@ -435,6 +461,10 @@ class BacktestRunner:
             # Close previous day if exists
             if last_trade_day is not None:
                 close_tm = calendar.replace_time(last_trade_day, 15, 30)
+                # Settle the finished session at its raw close before the real
+                # close callback reads positions; the following clock move
+                # re-settles idempotently rather than duplicating the write.
+                broker.mark_session_close(last_trade_day)
                 self._clock.set_now(close_tm)
                 broker.set_clock(close_tm)
                 strategy._current_time = close_tm
@@ -745,7 +775,11 @@ class BacktestRunner:
         plan = plan or resolve_execution(config, strategy_cls)
         enabled = frame_type in {FrameType.DAY, FrameType.MIN30} and plan.queued and plan.explicit
         proxy = (
-            _BacktestNextOpenBrokerProxy(broker, mark_next_open=frame_type == FrameType.MIN30)
+            _BacktestNextOpenBrokerProxy(
+                broker,
+                mark_next_open=frame_type == FrameType.MIN30,
+                fill_at_open=plan.mode == "next_open",
+            )
             if enabled
             else None
         )
@@ -829,6 +863,9 @@ class BacktestRunner:
     ) -> None:
         if last_trade_day is None:
             return
+        # The final session has no following clock switch, so settle it at its
+        # raw close before the close callback and final liquidation.
+        broker.mark_session_close(last_trade_day)
         close_tm = calendar.replace_time(last_trade_day, 15, 30)
         self._set_strategy_time(strategy, broker, close_tm)
         await strategy.on_day_close(close_tm)

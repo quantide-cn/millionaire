@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import polars as pl
 import pyarrow.parquet as pq
 import pytest
 
@@ -31,6 +32,16 @@ from quantide.migrations import initialize_v1_profile
 _test_config_home = Path(os.environ["QUANTIDE_CONFIG_HOME"])
 _test_config_home.mkdir(parents=True, exist_ok=True)
 initialize_v1_profile(_test_config_home)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_baostock_socket_lock():
+    """Keep offline SDK doubles out of the running service's interprocess lock."""
+    from quantide.data.fetchers import baostock_session
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(baostock_session, "temporary_runtime_dir", lambda: _test_profile / "locks")
+        yield
 
 
 @pytest.fixture(scope="session")
@@ -72,12 +83,26 @@ def clean_failed_tasks(db):
     db.execute("DELETE FROM retry_logs")
 
 
+def _write_canonical_bars_copy(source: Path, target: Path) -> None:
+    """Copy a legacy bars fixture in the current 12-column daily schema."""
+    from quantide.data.models.daily_bars import DAILY_STORAGE_SCHEMA
+    from quantide.data.schema_projection import project_schema
+
+    frame = pl.read_parquet(source).with_columns(pl.col("date").cast(pl.Date))
+    # DailyBars is a wide physical store. Keep the adjustment, limit and ST
+    # columns in this fixture so model-level adjustment tests exercise the
+    # storage contract rather than an intentionally factor-free provider frame.
+    project_schema(frame, dict(DAILY_STORAGE_SCHEMA)).write_parquet(target)
+
+
 @pytest.fixture(scope="session")
 def asset_dir():
     with tempfile.TemporaryDirectory() as tmpdir:
         src = Path(__file__).parent / "assets"
         dst = Path(tmpdir) / "assets"
         shutil.copytree(src, dst)
+        for name in ("2024_bars.parquet", "2024_bars_ext_cols.parquet"):
+            _write_canonical_bars_copy(dst / name, dst / f"canonical_{name}")
         stock_list_src = (
             Path(__file__).resolve().parent.parent
             / "tests"

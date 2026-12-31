@@ -19,7 +19,7 @@ from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import write_json
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
 
-SAMPLE_VERSION = "v2"
+SAMPLE_VERSION = "v3"
 MANIFEST_NAME = "manifest.json"
 MAX_FILE_BYTES = 500 * 1024
 
@@ -157,19 +157,67 @@ def verify_samples(root: Path | None = None) -> SampleManifest:
     return manifest
 
 
+def _sample_file(
+    directory: Path, manifest: SampleManifest, dataset: DatasetId
+) -> pl.DataFrame | None:
+    item = manifest.datasets.get(dataset)
+    if item is None:
+        return None
+    return pl.read_parquet(directory / item.file)
+
+
+def _standard_bars_1d(
+    frame: pl.DataFrame, directory: Path, manifest: SampleManifest
+) -> pl.DataFrame:
+    """Project the daily sample onto the pure OHLCVA ``bars:1d`` contract.
+
+    Adjustment factors, limit prices and ST status are separate datasets now,
+    so they are never joined onto the daily oracle here.  The sample-only
+    metadata columns (``sec_type``/``case``/``layer``) stay for scoping.
+    """
+    from quantide.data.datasets.schema import schema_for
+
+    del directory, manifest
+    columns = list(schema_for("bars:1d").columns)
+    result = frame.drop(
+        [
+            name
+            for name in ("price_status", "turnover_rate", "turnover_status")
+            if name in frame.columns
+        ]
+    )
+    extras = [name for name in ("sec_type", "case", "layer") if name in result.columns]
+    return result.select([*columns, *extras])
+
+
+def _standard_bars_30m(frame: pl.DataFrame) -> pl.DataFrame:
+    """Project the 30-minute sample onto date/asset/OHLCV/amount."""
+    from quantide.data.datasets.schema import schema_for
+
+    columns = list(schema_for("bars:30m").columns)
+    result = frame.drop([name for name in ("price_status",) if name in frame.columns])
+    if "amount" not in result.columns:
+        result = result.with_columns(pl.lit(None, dtype=pl.Float64).alias("amount"))
+    extras = [name for name in ("sec_type", "case", "layer") if name in result.columns]
+    return result.select([*columns, *extras])
+
+
 def read_sample(
     dataset: DatasetId,
     root: Path | None = None,
     *,
     layer: str | None = None,
 ) -> pl.DataFrame:
-    """Read one sample dataset, optionally filtered to a single layer."""
+    """Read one sample dataset in its current canonical comparison shape."""
     directory = root or bundled_sample_dir()
     manifest = load_manifest(directory)
-    item = manifest.datasets.get(dataset)
-    if item is None:
+    frame = _sample_file(directory, manifest, dataset)
+    if frame is None:
         return pl.DataFrame()
-    frame = pl.read_parquet(directory / item.file)
+    if dataset == "bars:1d":
+        frame = _standard_bars_1d(frame, directory, manifest)
+    elif dataset == "bars:30m":
+        frame = _standard_bars_30m(frame)
     if layer and "layer" in frame.columns:
         frame = frame.filter(pl.col("layer") == layer)
     return frame

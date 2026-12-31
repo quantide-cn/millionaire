@@ -1,4 +1,4 @@
-"""系统设置 - 定时任务模块
+"""系统设置 - 数据同步
 
 提供定时任务的可视化管理，包括查看任务列表、启用/禁用任务、
 手动触发执行、查看最近执行结果。
@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
+import fasthtml.common as fh
 from apscheduler.triggers.cron import CronTrigger
 from fasthtml.common import *
 from fasthtml.common import (
@@ -40,54 +44,29 @@ from monsterui.all import (
 )
 from starlette.requests import Request
 
+from quantide.config.settings import get_timezone
+from quantide.core.message import msg_hub
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar as trade_calendar
 from quantide.data.models.stocks import stock_list
 from quantide.data.sqlite import db
 from quantide.service import maintenance
+from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.web.application import fast_app
+from quantide.web.components.baostock_usage import minute30_background_notice
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.system._auth import require_admin
+from quantide.web.pages.system.job_definitions import (
+    HIDDEN_JOB_IDS,
+    LEGACY_JOB_NAMES,
+    PREDEFINED_JOBS,
+    minute30_status,
+)
+from quantide.web.pages.system.minute_jobs import latest_minute_task, minute_result, minute_running
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
 
 # 定义子路由应用
 system_jobs_app, rt = fast_app(hdrs=AppTheme.headers())
-
-
-# ========== 预置任务定义 ==========
-
-PREDEFINED_JOBS: dict[str, dict[str, Any]] = {
-    "daily_bars_sync": {
-        "name": "每日数据维护",
-        "cron": "35 17,18 * * 1-5",  # 收盘后 17:35/18:35，周一到周五
-        "description": "统一补齐日线、30 分钟、市值、指数与成分（17:35 主跑，18:35 重试）",
-        "enabled": True,
-    },
-    "stock_list_sync": {
-        "name": "股票列表同步",
-        "cron": "0 16 * * *",  # 每天 16:00
-        "description": "更新证券列表（上市/退市）",
-        "enabled": True,
-    },
-    "calendar_sync": {
-        "name": "交易日历同步",
-        "cron": "0 9 * * 1",  # 每周一 09:00
-        "description": "更新节假日和调休数据",
-        "enabled": True,
-    },
-    "daily_snapshot": {
-        "name": "日终快照",
-        "cron": "5 15 * * 1-5",  # 每天 15:05，周一到周五
-        "description": "记录当天收盘持仓快照",
-        "enabled": True,
-    },
-    "market_snapshot": {
-        "name": "行情快照",
-        "cron": "*/5 9-15 * * 1-5",  # 每5分钟，9点到15点，周一到周五
-        "description": "记录最新行情数据",
-        "enabled": True,
-    },
-}
 
 
 JOB_SETTINGS_TABLE = "job_settings"
@@ -108,7 +87,7 @@ class JobHistoryRecord:
     job_id: str = ""
     job_name: str = ""
     executed_at: datetime.datetime = field(default_factory=datetime.datetime.now)
-    status: str = "success"  # success, error
+    status: str = "success"  # success, partial, blocked, skipped, error
     message: str = ""
     duration_ms: int = 0
 
@@ -214,7 +193,9 @@ def _save_job_history(
 
 
 def _get_job_history(job_id: str, limit: int = 5) -> list[JobHistoryRecord]:
-    """获取任务最近执行记录"""
+    """获取任务最近执行记录；内部任务的记录不在页面上展示。"""
+    if job_id in HIDDEN_JOB_IDS:
+        return []
     _init_job_history_table()
     records = list(
         db["job_history"].rows_where(
@@ -224,7 +205,7 @@ def _get_job_history(job_id: str, limit: int = 5) -> list[JobHistoryRecord]:
             limit=limit,
         )
     )
-    return [JobHistoryRecord.from_dict(dict(r)) for r in records]
+    return [_with_display_name(JobHistoryRecord.from_dict(dict(r))) for r in records]
 
 
 def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
@@ -236,73 +217,100 @@ def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
             limit=limit,
         )
     )
-    return [JobHistoryRecord.from_dict(dict(r)) for r in records]
+    visible = [r for r in records if str(r["job_id"]) not in HIDDEN_JOB_IDS]
+    return [_with_display_name(JobHistoryRecord.from_dict(dict(r))) for r in visible]
 
 
-# ========== 任务执行函数 ==========
+#: Tag stored in a ``data_sync_tasks.params`` payload for the jobs-page one-off run.
+MINUTE30_ORIGIN = "minute30_one_off"
 
 
-def _run_daily_bars_sync() -> None:
-    """日线数据同步任务"""
+def _display_job_name(job_id: str, job_name: str) -> str:
+    """Map a history row's stored job name to the current display name, without writing."""
+    job_def = PREDEFINED_JOBS.get(job_id)
+    if job_def and job_def.get("name"):
+        return str(job_def["name"])
+    return LEGACY_JOB_NAMES.get(job_name, job_name)
+
+
+def _with_display_name(record: JobHistoryRecord) -> JobHistoryRecord:
+    record.job_name = _display_job_name(record.job_id, record.job_name)
+    return record
+
+
+def _parse_task_time(value: Any) -> datetime.datetime | None:
+    if isinstance(value, datetime.datetime):
+        return value
+    if not value:
+        return None
     try:
-        message = maintenance.maintain_data()
-        _save_job_history("daily_bars_sync", "每日数据维护", "success", message)
-    except Exception as exc:
-        logger.exception("每日数据维护失败")
-        _save_job_history("daily_bars_sync", "每日数据维护", "error", str(exc))
+        return datetime.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
 
 
-def _run_stock_list_sync() -> None:
-    """股票列表同步任务"""
-    logger.info("Running stock list sync job")
-    try:
-        stock_list.update()
-        _save_job_history("stock_list_sync", "股票列表同步", "success", "更新完成")
-    except Exception as e:
-        logger.error(f"Stock list sync failed: {e}")
-        _save_job_history("stock_list_sync", "股票列表同步", "error", str(e))
+def _latest_minute30_oneoff_task() -> dict[str, Any] | None:
+    """Read the newest persisted one-off minute30 task; missing table means never run."""
+    return latest_minute_task(one_off=True)
 
 
-def _run_calendar_sync() -> None:
-    """交易日历同步任务"""
-    logger.info("Running calendar sync job")
-    try:
-        trade_calendar.update()
-        _save_job_history("calendar_sync", "交易日历同步", "success", "更新完成")
-    except Exception as e:
-        logger.error(f"Calendar sync failed: {e}")
-        _save_job_history("calendar_sync", "交易日历同步", "error", str(e))
+def _minute30_completion() -> tuple[bool, datetime.datetime | None]:
+    """Whether the one-off all-market 30-minute sync finished, and when.
+
+    The durable ``data_sync_tasks`` row is the source of truth so a restart
+    does not bring the action back.  An active run keeps the current display
+    (button plus progress notice); a failed or interrupted one stays retryable.
+    """
+    from quantide.web.pages import wizard_state
+
+    if wizard_state._sync_status.get("minute30_running"):
+        return False, None
+    task = _latest_minute30_oneoff_task()
+    if not task or str(task.get("status") or "") != "done":
+        return False, None
+    return True, _parse_task_time(task.get("finished_at"))
 
 
-def _run_snapshot(job_id: str, label: str, operation: Callable[[], str]) -> None:
-    try:
-        message = operation()
-        _save_job_history(job_id, label, "success", message)
-    except Exception as exc:
-        _save_job_history(job_id, label, "error", str(exc))
+def _job_progress_detail(job_id: str) -> Any:
+    """Render the active persisted task without creating a second download."""
+    task = latest_minute_task() if job_id == "minute30" else None
+    if not task:
+        return Span()
+    progress = max(0, min(100, int(task.get("progress") or 0)))
+    return Div(
+        P(f"本次进度 {progress}% · {task.get('message') or ''}", cls="text-sm text-gray-600"),
+        Div(
+            Div(style=f"width:{progress}%", cls="h-2 rounded bg-green-500"),
+            cls="h-2 rounded bg-gray-200 overflow-hidden",
+        ),
+        data_job_progress="minute30",
+    )
 
 
-def _run_daily_snapshot() -> None:
-    """日终快照任务。"""
-    from quantide.service.maintenance import snapshot_accounts
-
-    _run_snapshot("daily_snapshot", "日终快照", snapshot_accounts)
-
-
-def _run_market_snapshot() -> None:
-    """行情快照任务。"""
-    from quantide.service.maintenance import snapshot_market
-
-    _run_snapshot("market_snapshot", "行情快照", snapshot_market)
+def _snapshot_trading_accounts() -> str | maintenance.SkippedJob:
+    """Do not cancel orders or settle positions on a closed market day."""
+    today = maintenance.market_now().date()
+    if today.weekday() >= 5 or not trade_calendar.is_trade_day(today):
+        return maintenance.SkippedJob("非交易日，已跳过资产快照")
+    return maintenance.snapshot_accounts()
 
 
-JOB_FUNCTIONS = {
-    "daily_bars_sync": _run_daily_bars_sync,
-    "stock_list_sync": _run_stock_list_sync,
-    "calendar_sync": _run_calendar_sync,
-    "daily_snapshot": _run_daily_snapshot,
-    "market_snapshot": _run_market_snapshot,
+# The scheduler and the manual actions share one dispatch and one history write.
+JOB_FUNCTIONS: dict[str, Callable[[], Any]] = {
+    "daily_bars_sync": lambda: maintenance.maintain_data(),
+    "stock_list_sync": lambda: stock_list.update(),
+    "calendar_sync": lambda: trade_calendar.update(),
+    "daily_snapshot": _snapshot_trading_accounts,
+    "market_snapshot": lambda: maintenance.snapshot_market(),
 }
+_JOB_LOCKS = {job_id: threading.Lock() for job_id in PREDEFINED_JOBS}
+
+
+def _run_scheduled(job_id: str) -> None:
+    try:
+        _run_job_now(job_id)
+    except Exception:
+        logger.exception("定时执行失败：{}", job_id)
 
 
 # ========== 任务状态管理 ==========
@@ -310,15 +318,55 @@ JOB_FUNCTIONS = {
 _job_enabled_state: dict[str, bool] = {}
 
 
-def _init_scheduler_jobs() -> None:
-    """初始化调度器任务"""
-    _init_job_history_table()
-    _job_enabled_state.update(_load_persisted_job_enabled_state())
-
-    # 确保调度器已初始化
+def _ensure_scheduler_started() -> None:
     if not scheduler._is_running:
         scheduler.init()
         scheduler.start()
+
+
+def _scheduler_timezone() -> Any:
+    """Return the effective market timezone the scheduler was configured with."""
+    return getattr(scheduler.scheduler, "timezone", None) or get_timezone()
+
+
+def _register_predefined_job(job_id: str) -> None:
+    job_def = PREDEFINED_JOBS.get(job_id)
+    if not job_def or job_id not in JOB_FUNCTIONS:
+        return
+    # ``CronTrigger`` defaults to the *host* timezone. Without the explicit
+    # market timezone a UTC host fires every crontab field hours late even
+    # though the scheduler object itself is configured for Shanghai.
+    # Our displayed crontabs use Sunday=0. APScheduler counts from Monday=0.
+    # Use names for the supported weekdays so a new numeric pattern cannot silently shift.
+    fields, weekday = job_def["cron"].rsplit(maxsplit=1)
+    market_days = {"1": "mon", "1-5": "mon-fri", "*": "*"}[weekday]
+    trigger = CronTrigger.from_crontab(f"{fields} {market_days}", timezone=_scheduler_timezone())
+    scheduler.add_job(
+        _run_scheduled,
+        args=[job_id],
+        trigger=trigger,
+        id=job_id,
+        name=job_def["name"],
+        replace_existing=True,
+        coalesce=True,
+        misfire_grace_time=None,
+        max_instances=1,
+    )
+
+
+def _init_scheduler_jobs(*, catch_up: bool = True) -> None:
+    """初始化调度器任务.
+
+    ``catch_up`` schedules the one-shot startup maintenance pass that fills any
+    gaps left by downtime.  A first-install completion calls this with
+    ``catch_up=False``: it has just run the full pipeline, so an immediate extra
+    pass would only duplicate work, and it must still register the same recurring
+    schedule a normal boot does.
+    """
+    _init_job_history_table()
+    _job_enabled_state.update(_load_persisted_job_enabled_state())
+
+    _ensure_scheduler_started()
 
     # 注册预置任务
     for job_id, job_def in PREDEFINED_JOBS.items():
@@ -335,25 +383,13 @@ def _init_scheduler_jobs() -> None:
             elif not enabled and existing_job.next_run_time:
                 scheduler.scheduler.pause_job(job_id)
         elif enabled:
-            # 添加新任务
-            trigger = CronTrigger.from_crontab(job_def["cron"])
-            func = JOB_FUNCTIONS.get(job_id)
-            if func:
-                scheduler.add_job(
-                    func,
-                    trigger=trigger,
-                    id=job_id,
-                    name=job_def["name"],
-                    replace_existing=True,
-                    coalesce=True,
-                    misfire_grace_time=None,
-                    max_instances=1,
-                )
+            _register_predefined_job(job_id)
 
-    if _job_enabled_state.get("daily_bars_sync", True):
+    if catch_up and _job_enabled_state.get("daily_bars_sync", True):
         scheduler.add_job(
-            _run_daily_bars_sync,
+            _run_scheduled,
             "date",
+            args=["daily_bars_sync"],
             id="data_maintenance_startup",
             replace_existing=True,
             misfire_grace_time=None,
@@ -365,50 +401,99 @@ def _toggle_job(job_id: str, enabled: bool) -> None:
     _job_enabled_state[job_id] = enabled
     _save_job_enabled_state(job_id, enabled)
 
-    job = scheduler.scheduler.get_job(job_id)
-    if job:
+    if enabled:
+        _ensure_scheduler_started()
+    sched_obj = getattr(scheduler, "scheduler", None)
+    job = sched_obj.get_job(job_id) if sched_obj is not None else None
+    if sched_obj is not None and job is not None:
         if enabled:
-            scheduler.scheduler.resume_job(job_id)
+            sched_obj.resume_job(job_id)
         else:
-            scheduler.scheduler.pause_job(job_id)
+            sched_obj.pause_job(job_id)
+    elif enabled:
+        _register_predefined_job(job_id)
 
 
-def _run_job_now(job_id: str) -> None:
-    """立即执行任务"""
-    func = JOB_FUNCTIONS.get(job_id)
-    if func:
-        import asyncio
-        import time
+def _run_job_now(job_id: str) -> str:
+    """Run one known operation, never overlap it or log a failure as a success.
 
-        start = time.time()
-        try:
-            if asyncio.iscoroutinefunction(func):
-                asyncio.run(func())
-            else:
-                func()
-            duration_ms = int((time.time() - start) * 1000)
-            _save_job_history(
-                job_id,
-                PREDEFINED_JOBS[job_id]["name"],
-                "success",
-                "手动执行成功",
-                duration_ms,
+    A ``SkippedJob`` result means the pass had nothing to do (for example a
+    market snapshot outside trading hours): it logs one line and writes no
+    history row at all, so internal skips never show up as failures.
+    """
+    name = PREDEFINED_JOBS[job_id]["name"]
+    lock = _JOB_LOCKS[job_id]
+    if not lock.acquire(blocking=False):
+        return f"{name}正在执行，请勿重复提交。"
+    start = time.monotonic()
+    status, message = "success", "更新完成"
+    skipped = False
+    result: Any = None
+    try:
+        result = JOB_FUNCTIONS[job_id]()
+        if isinstance(result, maintenance.SkippedJob):
+            skipped, status, message = True, "skipped", result.message
+        elif isinstance(result, maintenance.MaintenanceResult):
+            message = str(result)
+            if result.reason_code:
+                message = f"{message}（原因：{result.reason_code}）"
+            status = {
+                "completed": "success",
+                "partial": "partial",
+                "blocked": "blocked",
+                "failed": "error",
+                "skipped": "skipped",
+            }.get(result.status, "error")
+        elif isinstance(result, str) and result:
+            message = result
+    except Exception as exc:
+        status, message = "error", str(exc)
+        raise
+    finally:
+        lock.release()
+        if job_id == "daily_bars_sync" and not skipped:
+            msg_hub.publish(
+                DATA_SYNC_COMPLETED_TOPIC,
+                {
+                    "job_id": job_id,
+                    "status": status,
+                    "completed": status in {"success", "partial"},
+                    "message": message,
+                    "reason_code": getattr(result, "reason_code", ""),
+                    "completed_windows": getattr(result, "completed_windows", 0),
+                    "remaining_windows": getattr(result, "remaining_windows", 0),
+                    "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                },
             )
-        except Exception as e:
-            duration_ms = int((time.time() - start) * 1000)
-            _save_job_history(
-                job_id,
-                PREDEFINED_JOBS[job_id]["name"],
-                "error",
-                str(e),
-                duration_ms,
-            )
-            raise
+        if skipped:
+            logger.info("任务 {} 跳过本次执行：{}", job_id, message)
+        else:
+            _save_job_history(job_id, name, status, message, int((time.monotonic() - start) * 1000))
+    return f"{name}：{message}"
 
 
 def _get_job_status(job_id: str) -> dict[str, Any]:
     """获取任务状态"""
-    job = scheduler.scheduler.get_job(job_id)
+    if job_id == "minute30":
+        task = latest_minute_task() or {}
+        task_status = str(task.get("status") or "")
+        enabled, description = minute30_status(
+            running=task_status in {"pending", "running"}, done=task_status == "done"
+        )
+        return {
+            "id": job_id,
+            "name": "沪深 30 分钟线",
+            "cron": "后台任务" if enabled else "仅手动",
+            "description": description,
+            "tooltip": description,
+            "enabled": enabled,
+            "running": task_status in {"pending", "running"},
+            "has_scheduler_job": False,
+            "next_run": None,
+            "last_run": None,
+        }
+    sched_obj = getattr(scheduler, "scheduler", None)
+    job = sched_obj.get_job(job_id) if sched_obj is not None else None
     job_def = PREDEFINED_JOBS.get(job_id, {})
     enabled = _job_enabled_state.get(job_id, job_def.get("enabled", True))
 
@@ -420,7 +505,9 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
         "name": job_def.get("name", job_id),
         "cron": job_def.get("cron", ""),
         "description": job_def.get("description", ""),
+        "tooltip": job_def.get("tooltip", ""),
         "enabled": enabled,
+        "running": bool(_JOB_LOCKS.get(job_id) and _JOB_LOCKS[job_id].locked()),
         "has_scheduler_job": job is not None,
         "next_run": job.next_run_time.isoformat() if job and job.next_run_time else None,
         "last_run": last_run,
@@ -429,6 +516,10 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
 
 def _format_cron(cron: str) -> str:
     """将 cron 表达式格式化为可读文本"""
+    if cron == "35 17,18 * * 1-5":
+        return "周一至周五 17:35、18:35"
+    if cron == "*/5 9-15 * * 1-5":
+        return "周一至周五 9–15 时，每 5 分钟"
     parts = cron.split()
     if len(parts) == 5:
         minute, hour, day, month, dow = parts
@@ -446,10 +537,12 @@ def _format_cron(cron: str) -> str:
 # ========== UI 组件 ==========
 
 
-def _build_job_status_badge(enabled: bool) -> Span:
+def _build_job_status_badge(enabled: bool, *, running: bool = False) -> Span:
     """构建状态徽章"""
+    if running:
+        return Span("运行中", cls="text-blue-600 font-medium")
     if enabled:
-        return Span("运行中", cls="text-green-600 font-medium")
+        return Span("等待调度", cls="text-green-600 font-medium")
     return Span("已停止", cls="text-red-600 font-medium")
 
 
@@ -462,16 +555,24 @@ def _build_status_dot(enabled: bool) -> str:
 
 def _build_history_table(history: list[JobHistoryRecord]) -> Table:
     """构建历史记录表格"""
+    status_labels = {
+        "success": ("✅", "成功", "text-green-600"),
+        "partial": ("⚠️", "部分完成", "text-amber-600"),
+        "blocked": ("⛔", "已阻断", "text-amber-700"),
+        "skipped": ("⏭️", "跳过", "text-gray-600"),
+        "error": ("❌", "失败", "text-red-600"),
+    }
     rows = []
     for record in history:
-        status_icon = "✅" if record.status == "success" else "❌"
-        status_cls = "text-green-600" if record.status == "success" else "text-red-600"
+        status_icon, status_label, status_cls = status_labels.get(
+            record.status, ("❌", "失败", "text-red-600")
+        )
         rows.append(
             Tr(
                 Td(record.executed_at.strftime("%Y-%m-%d %H:%M:%S"), cls="px-4 py-2 text-sm"),
                 Td(
                     Span(
-                        f"{status_icon} {'成功' if record.status == 'success' else '失败'}",
+                        f"{status_icon} {status_label}",
                         cls=status_cls,
                     ),
                     cls="px-4 py-2 text-sm",
@@ -491,7 +592,10 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
                     "执行时间",
                     cls="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
-                Th("状态", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th(
+                    "执行结果",
+                    cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
+                ),
                 Th("说明", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
             )
         ),
@@ -500,19 +604,116 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
     )
 
 
+#: Turns a submitted sync button into a disabled running state to block double clicks.
+_SYNC_ONSUBMIT = (
+    "const b=this.querySelector('button[type=submit]');"
+    "if(b){b.textContent='同步中';b.disabled=true;}"
+)
+
+
+def _sync_running_button(name: str, aria_label: str) -> Any:
+    """Render the disabled ``同步中`` button shown while a sync owns its slot."""
+    return fh.Button(
+        "同步中",
+        type="button",
+        disabled=True,
+        cls="q-btn q-btn--sm q-btn--ghost opacity-60 cursor-not-allowed",
+        data_status="running",
+        aria_label=aria_label,
+    )
+
+
+def _sync_button(job_id: str, name: str) -> Any:
+    lock = _JOB_LOCKS.get(job_id)
+    if lock is not None and lock.locked():
+        return _sync_running_button(name, f"同步中：{name}")
+    return fh.Form(
+        fh.Button(
+            "立即同步",
+            type="submit",
+            cls="q-btn q-btn--sm q-btn--ghost",
+            aria_label=f"立即同步：{name}",
+        ),
+        method="post",
+        action=f"/system/jobs/run/{job_id}",
+        onsubmit=_SYNC_ONSUBMIT,
+        cls="inline-flex m-0",
+    )
+
+
+def _name_cell(name: str, tooltip: str | None) -> Any:
+    """Render a job name whose hover text explains the task in plain language."""
+    if tooltip:
+        return Td(
+            Span(name, title=tooltip, cls="cursor-help"),
+            cls="px-4 py-3 text-sm font-medium text-gray-900",
+        )
+    return Td(name, cls="px-4 py-3 text-sm font-medium text-gray-900")
+
+
+def _minute30_done_label(finished_at: datetime.datetime | None) -> Any:
+    text = f"已完成（{finished_at.strftime('%Y-%m-%d %H:%M')}）" if finished_at else "已完成"
+    return Span(text, cls="text-sm text-emerald-700", data_status="done")
+
+
+def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None) -> Any:
+    """Render the all-market 30-minute row: running, completed or clickable sync."""
+    from quantide.web.pages import wizard_state
+
+    running = bool(wizard_state._sync_status.get("minute30_running") or minute_running())
+    done = False
+    if running:
+        action: Any = _sync_running_button("沪深 30 分钟线", "同步中：沪深 30 分钟线")
+    else:
+        done, finished_at = _minute30_completion() if completion is None else completion
+        action = (
+            _minute30_done_label(finished_at)
+            if done
+            else _sync_button("minute30", "沪深 30 分钟线")
+        )
+    _, description = minute30_status(running=running, done=done)
+    return Tr(
+        Td(
+            Span("沪深 30 分钟线", title=description, cls="cursor-help"),
+            cls="px-4 py-3 text-sm font-medium",
+        ),
+        Td(
+            description,
+            colspan=4,
+            cls="px-4 py-3 text-sm text-gray-500",
+        ),
+        Td(
+            action,
+            A(
+                "详情",
+                href="/system/jobs/detail/minute30",
+                cls="q-btn q-btn--sm q-btn--ghost ml-2",
+            ),
+            cls="px-4 py-3",
+        ),
+        id="minute30-sync",
+        data_job_id="minute30",
+    )
+
+
 def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
     """构建任务列表表格"""
     rows = []
     for job in jobs_status:
-        _build_status_dot(job["enabled"])
+        if job["id"] in HIDDEN_JOB_IDS:
+            continue
         toggle_url = f"/system/jobs/toggle/{job['id']}"
         detail_url = f"/system/jobs/detail/{job['id']}"
+        tooltip = job.get("tooltip") or PREDEFINED_JOBS.get(job["id"], {}).get("tooltip")
 
         rows.append(
             Tr(
-                Td(job["name"], cls="px-4 py-3 text-sm font-medium text-gray-900"),
+                _name_cell(job["name"], tooltip),
                 Td(_format_cron(job["cron"]), cls="px-4 py-3 text-sm text-gray-500"),
-                Td(_build_job_status_badge(job["enabled"]), cls="px-4 py-3 text-sm"),
+                Td(
+                    _build_job_status_badge(job["enabled"], running=bool(job.get("running"))),
+                    cls="px-4 py-3 text-sm",
+                ),
                 Td(
                     job["last_run"].executed_at.strftime("%Y-%m-%d %H:%M")
                     if job["last_run"]
@@ -532,7 +733,8 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
                     ),
                     cls="px-4 py-3 text-sm",
                 ),
-                cls="hover:bg-gray-50 cursor-pointer job-row",
+                Td(_sync_button(job["id"], job["name"]), cls="px-4 py-3"),
+                cls="hover:bg-gray-50 job-row",
                 data_job_id=job["id"],
             )
         )
@@ -548,15 +750,19 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
                     "调度时间",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
-                Th("状态", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th(
+                    "运行状态",
+                    cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
+                ),
                 Th(
                     "上次执行",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th("操作", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th("手动同步", cls="px-4 py-3 text-left text-xs font-medium text-gray-500"),
             )
         ),
-        Tbody(*rows),
+        Tbody(*rows, _minute_row()),
         cls="min-w-full divide-y divide-gray-200",
     )
 
@@ -565,7 +771,16 @@ def _build_detail_panel(job_id: str) -> Div:
     """构建任务详情面板"""
     job = _get_job_status(job_id)
     history = _get_job_history(job_id, limit=5)
-
+    minute = job_id == "minute30"
+    running = minute and job["running"]
+    if minute and (task := latest_minute_task()) and not running:
+        history = [
+            JobHistoryRecord(
+                executed_at=_parse_task_time(task["created_at"]) or datetime.datetime.now(),
+                status="success" if task["status"] == "done" else "error",
+                message=minute_result(task),
+            )
+        ]
     return Div(
         Div(
             H3(job["name"], cls="text-lg font-semibold text-gray-900"),
@@ -579,23 +794,27 @@ def _build_detail_panel(job_id: str) -> Div:
         Div(
             P(f"调度时间: {_format_cron(job['cron'])}", cls="text-sm text-gray-600 mb-1"),
             P(f"描述: {job['description']}", cls="text-sm text-gray-600 mb-1"),
-            P("状态: ", cls="text-sm text-gray-600 mb-3"),
+            P(
+                "运行状态：",
+                _build_job_status_badge(job["enabled"], running=bool(job.get("running"))),
+                cls="text-sm mb-3",
+            ),
             cls="mb-4",
         ),
         Div(
+            _job_progress_detail(job_id) if running else None,
             H4("最近执行记录", cls="text-sm font-medium text-gray-700 mb-2"),
             _build_history_table(history),
             cls="mb-4",
         ),
         Div(
-            A(
-                "立即执行",
-                href=f"/system/jobs/run/{job_id}",
-                cls="btn btn-primary",
-            ),
+            None if running else _sync_button(job_id, job["name"]),
             cls="text-center",
         ),
         cls="bg-white rounded-lg shadow-lg p-6 mb-4 job-detail",
+        hx_get="/system/jobs/detail/minute30" if running else None,
+        hx_trigger="every 2s" if running else None,
+        hx_swap="outerHTML" if running else None,
     )
 
 
@@ -627,41 +846,46 @@ def _build_sync_all_form() -> Any:
 
 @rt("/")
 async def index(req: Request) -> Any:
-    """任务列表页面"""
-    _init_scheduler_jobs()
+    """任务列表页面（只读，不触发任务调度副作用）"""
+    _init_job_history_table()
+    _job_enabled_state.update(_load_persisted_job_enabled_state())
 
-    jobs_status = [_get_job_status(job_id) for job_id in PREDEFINED_JOBS]
+    jobs_status = [
+        _get_job_status(job_id) for job_id in PREDEFINED_JOBS if job_id not in HIDDEN_JOB_IDS
+    ]
     query = getattr(req, "query_params", {}) or {}
     message = str(query.get("message") or "")
     tone = str(query.get("tone") or "success")
 
-    layout = MainLayout(title="定时任务")
+    layout = MainLayout(title="数据同步")
     layout.set_sidebar_active("/system/jobs")
 
     page_content = Div(
         Div(
             Div(
                 UkIcon("clock", size=32, cls="mr-3", style=f"color: {PRIMARY_COLOR};"),
-                H2("定时任务", cls="text-2xl font-bold"),
+                H2("数据同步", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
             _build_sync_all_form(),
-            cls="mb-6 flex items-start justify-between gap-4",
+            cls="mb-6 flex flex-wrap items-center justify-between gap-4",
         ),
         _build_flash(message, tone) if message else None,
         Div(
             P(
-                "系统预置定时任务，用于自动同步行情数据和执行日终处理；"
-                "同步操作与执行记录统一在本页查看。",
+                "点击「立即同步」只执行该行任务一次，不改变定时设置。自动同步范围请在",
+                A("数据源", href="/system/datasource/", cls="underline"),
+                "中设置。",
                 cls="text-sm text-gray-500 mb-4",
             ),
         ),
         Div(
             _build_jobs_table(jobs_status),
             id="jobs-table",
-            cls="bg-white rounded-lg shadow overflow-hidden",
+            cls="card overflow-x-auto",
         ),
-        cls="p-8",
+        minute30_background_notice(notice_id="jobs-minute30-notice"),
+        cls="p-4 md:p-8",
     )
 
     layout.set_main_block(page_content)
@@ -671,66 +895,96 @@ async def index(req: Request) -> Any:
 @rt("/sync-all", methods=["POST"])
 async def sync_all(req: Request) -> Any:
     """Run the full data maintenance job and report its result on the job page."""
-    import time
-    from urllib.parse import quote
+    return await run_job(req, "daily_bars_sync")
 
+
+@rt("/retry-data-gap", methods=["POST"])
+async def retry_data_gap(req: Request) -> Any:
+    """Retry unresolved daily data gaps from the risk event center."""
     denied = require_admin(req)
     if denied is not None:
         return denied
-    start = time.time()
     try:
-        message = await asyncio.to_thread(maintenance.maintain_data)
-    except Exception as exc:
-        duration_ms = int((time.time() - start) * 1000)
-        _save_job_history("daily_bars_sync", "每日数据维护", "error", str(exc), duration_ms)
-        logger.error(f"Manual full sync failed: {exc}")
+        from quantide.service.data_gaps import DataGapStore
+
+        DataGapStore().release_cooldown()
+        message = await asyncio.to_thread(_run_job_now, "daily_bars_sync")
         return RedirectResponse(
-            f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error",
+            f"/system/risk-events/?message={quote(str(message))}", status_code=303
+        )
+    except Exception as exc:
+        logger.error("Data gap retry failed: {}", exc)
+        return RedirectResponse(
+            f"/system/risk-events/?message={quote(f'同步失败：{exc}')}&tone=error",
             status_code=303,
         )
-    duration_ms = int((time.time() - start) * 1000)
-    _save_job_history("daily_bars_sync", "每日数据维护", "success", message, duration_ms)
-    return RedirectResponse(
-        f"/system/jobs/?message={quote('已执行全部数据同步，结果见下方执行记录')}",
-        status_code=303,
-    )
 
 
 @rt("/toggle/{job_id}")
-async def toggle_job(job_id: str) -> Any:
+async def toggle_job(req: Request, job_id: str) -> Any:
     """启用/禁用任务"""
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
     job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+    if not job_def or job_id in HIDDEN_JOB_IDS:
         return RedirectResponse("/system/jobs/", status_code=303)
 
-    current_enabled = _job_enabled_state.get(job_id, job_def["enabled"])
+    if job_id in _job_enabled_state:
+        current_enabled = _job_enabled_state[job_id]
+    else:
+        persisted = _load_persisted_job_enabled_state()
+        current_enabled = persisted.get(job_id, job_def["enabled"])
     new_enabled = not current_enabled
     _toggle_job(job_id, new_enabled)
 
     return RedirectResponse("/system/jobs/", status_code=303)
 
 
-@rt("/run/{job_id}")
-async def run_job(job_id: str) -> Any:
-    """手动执行任务"""
-    job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+def _start_minute_sync() -> str:
+    from quantide.web.pages.wizard_sync import start_minute30_background_sync
+
+    if not minute_running() and start_minute30_background_sync(
+        mode="all_shsz", origin=MINUTE30_ORIGIN
+    ):
+        return "已启动沪深 30 分钟线后台同步。"
+    return "30 分钟线正在后台同步，请勿重复提交。"
+
+
+@rt("/run/{job_id}", methods=["POST"])
+async def run_job(req: Request, job_id: str) -> Any:
+    """Run only the requested job. Minute backfills own a separate async slot."""
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    if job_id != "minute30" and (job_id not in PREDEFINED_JOBS or job_id in HIDDEN_JOB_IDS):
         return RedirectResponse("/system/jobs/", status_code=303)
-
     try:
-        _run_job_now(job_id)
-        logger.info(f"Job {job_id} executed manually")
-    except Exception as e:
-        logger.error(f"Job {job_id} execution failed: {e}")
-
-    return RedirectResponse("/system/jobs/", status_code=303)
+        if job_id == "minute30":
+            message = _start_minute_sync()
+        else:
+            message = await asyncio.to_thread(_run_job_now, job_id)
+    except Exception as exc:
+        logger.error("Manual job {} failed: {}", job_id, exc)
+        return RedirectResponse(
+            f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error", status_code=303
+        )
+    return RedirectResponse(f"/system/jobs/?message={quote(str(message))}", status_code=303)
 
 
 @rt("/detail/{job_id}")
 async def job_detail(job_id: str) -> Any:
     """任务详情（HTMX 局部更新）"""
     job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+    if job_id != "minute30" and (not job_def or job_id in HIDDEN_JOB_IDS):
         return Div("任务不存在", cls="text-red-500 p-4")
 
     return _build_detail_panel(job_id)
+
+
+@rt("/progress/{job_id}")
+async def job_progress(job_id: str) -> Any:
+    """Return the live minute task progress fragment used by the detail panel."""
+    if job_id != "minute30":
+        return Span()
+    return _job_progress_detail(job_id)

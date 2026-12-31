@@ -17,21 +17,16 @@ from filelock import FileLock
 from loguru import logger
 
 from quantide.config.paths import get_app_config_dir
-from quantide.core.atomic_files import atomic_path, read_json_dict, write_json
+from quantide.core.atomic_files import atomic_path, read_json_dict
 from quantide.core.market_time import market_now
 from quantide.core.scheduler import scheduler as _scheduler_import
 from quantide.factors.alphatest import MIN_CROSS_SECTION, load_factor_panel
 from quantide.factors.metadata import Holding
 from quantide.factors.registry import all_factor_ids, factor_version
-from quantide.factors.research import (
-    STATISTICS_VERSION,
-    HorizonRequest,
-    common_cohort,
-    study_horizon,
-)
-from quantide.factors.universe import UniverseFilterConfig, attach_universe_eligibility
+from quantide.factors.research import STATISTICS_VERSION, common_cohort
+from quantide.factors.universe import UniverseFilterConfig
 from quantide.service import factor_profiles as _fp
-from quantide.service import factor_tracking_summary as _summary
+from quantide.service import factor_tracking_store as _store
 from quantide.service.factor_profiles import TrackingProfile, profiles_path
 from quantide.service.factor_profiles import (
     default_profile as _default_profile,
@@ -73,10 +68,11 @@ from quantide.service.factor_study import calendar_version, trading_days
 from quantide.service.factor_tracking_context import RefreshContext as _RefreshContext
 from quantide.service.factor_tracking_dates import lookback_start, panel_start
 from quantide.service.factor_tracking_inputs import (
+    TrackingPanel,
     _idempotency_key,
-    _panel_fingerprint,
-    _universe_hash,
     dispatch_panel_groups,
+    is_current,
+    refresh_order,
 )
 from quantide.service.worker_slot import TrackingService
 
@@ -102,11 +98,6 @@ def _profiles_path() -> Path:
     return profiles_path(_root())
 
 
-def _state_path(factor_id: str) -> Path:
-    return _root() / "snapshots" / f"{factor_id}.json"
-
-
-_STATE_LOCK = threading.RLock()
 _REFRESH_LOCK = threading.RLock()
 _REFRESHING: set[str] = set()
 _PENDING_REFRESH: set[str] = set()
@@ -155,27 +146,11 @@ def reset_profile(factor_id: str) -> TrackingProfile:
 
 
 def load_state(factor_id: str) -> dict[str, Any]:
-    with _STATE_LOCK:
-        payload = read_json_dict(_state_path(factor_id))
-        return {
-            "current": payload.get("current"),
-            "last_attempt": payload.get("last_attempt"),
-        }
+    return _store.load(factor_id)
 
 
 def _load_summary_state(factor_id: str) -> dict[str, Any]:
-    with _STATE_LOCK:
-        payload = read_json_dict(_summary.summary_path(_root(), factor_id))
-        if payload.get("version") != _summary.SUMMARY_VERSION:
-            payload = _summary.summary_payload(read_json_dict(_state_path(factor_id)))
-            write_json(_summary.summary_path(_root(), factor_id), payload)
-        return {"current": payload.get("current"), "last_attempt": payload.get("last_attempt")}
-
-
-def _write_state(factor_id: str, state: dict[str, Any]) -> None:
-    with _STATE_LOCK:
-        write_json(_state_path(factor_id), state)
-        write_json(_summary.summary_path(_root(), factor_id), _summary.summary_payload(state))
+    return _store.load(factor_id, overview=True)
 
 
 def is_refreshing(factor_id: str) -> bool:
@@ -374,37 +349,19 @@ def _load_panel(
 def _build_snapshot(
     factor_id: str,
     profile: TrackingProfile,
-    panel: Any,
-    data_cutoff: datetime.date,
+    batch: TrackingPanel,
     now: datetime.datetime,
-    calendar_days: tuple[datetime.date, ...],
     source: dict[str, Any],
     source_revision: int | None,
 ) -> dict[str, Any]:
-    panel, universe_diagnostics = attach_universe_eligibility(
-        panel,
-        UniverseFilterConfig.from_mapping(profile.universe_filter),
-        fill_timing="next_open" if profile.price_field == "open" else "auction_close",
-    )
-    results = [
-        study_horizon(
-            panel,
-            HorizonRequest(
-                factor=factor_id,
-                holding_days=holding,
-                start=lookback_start(data_cutoff, profile.lookback),
-                end=data_cutoff,
-                data_cutoff=data_cutoff,
-                price=profile.price_field,
-                calendar=calendar_days,
-            ),
-        )
-        for holding in profile.effective_holding_days
-    ]
+    batch.prepare(profile)
+    data_cutoff = batch.cutoff
+    results = batch.horizons(profile)
     primary = next(
         result for result in results if result.holding_days == profile.primary_holding_days
     )
-    latest_symbols = _latest_symbols(panel, factor_id, data_cutoff)
+    latest_symbols = _latest_symbols(batch.panel, factor_id, data_cutoff)
+    metrics = {str(result.holding_days): result.as_dict() for result in results}
     snapshot = {
         "factor_id": factor_id,
         "profile_revision": profile.revision,
@@ -414,9 +371,9 @@ def _build_snapshot(
         "dependency_hash": source.get("source_dependency_version"),
         "panel_start": panel_start(profile.lookback, data_cutoff).isoformat(),
         "evaluation_start": lookback_start(data_cutoff, profile.lookback).isoformat(),
-        "data_hash": _panel_fingerprint(panel),
-        "universe_hash": _universe_hash(panel),
-        "calendar_version": calendar_version(calendar_days),
+        "data_hash": batch.data_hash,
+        "universe_hash": batch.universe_hash,
+        "calendar_version": calendar_version(batch.days),
         "data_cutoff": data_cutoff.isoformat(),
         "source_token": source.get("source_token"),
         "source_revision": source_revision,
@@ -424,11 +381,11 @@ def _build_snapshot(
         "source_kind": "tracking",
         "status": "ok" if primary.daily_ic else "insufficient",
         "primary_holding_days": profile.primary_holding_days,
-        "primary_metrics": primary.as_dict(),
-        "horizon_metrics": {str(result.holding_days): result.as_dict() for result in results},
+        "primary_metrics": metrics[str(primary.holding_days)],
+        "horizon_metrics": metrics,
         "common_cohort": common_cohort(results).as_dict(),
         "universe_filter": UniverseFilterConfig.from_mapping(profile.universe_filter).as_dict(),
-        "universe_diagnostics": universe_diagnostics,
+        "universe_diagnostics": batch.diagnostics,
         "coverage": {
             "coverage_date": data_cutoff.isoformat(),
             "latest_symbols": latest_symbols,
@@ -512,30 +469,32 @@ def _publish_snapshot(
 ) -> dict[str, Any]:
     lock_path = getattr(fence, "lock_path", None)
     commit_lock = FileLock(str(lock_path), timeout=30) if lock_path else nullcontext()
-    with _fp.PROFILE_LOCK, _STATE_LOCK:
+    if callable(fence) and not fence():
+        return load_state(factor_id)
+    profile_lock = FileLock(str(_profiles_path()) + ".profiles.lock", timeout=30)
+    with _fp.PROFILE_LOCK, profile_lock, commit_lock, _store.transaction() as db:
+        state = _store.read(db, factor_id)
         if callable(fence) and not fence():
-            return load_state(factor_id)
-        with commit_lock:
-            latest = load_profile(factor_id)
-            state = load_state(factor_id)
-            if callable(fence) and not fence():
-                return state
-            accepted, status, revision = _publication_plan(
-                factor_id, profile, latest, snapshot, state
-            )
-            if revision is not None:
-                snapshot["input_revision"] = revision
-                snapshot["idempotency_key"] = _idempotency_key(factor_id, profile, snapshot)
-            if accepted:
-                state["current"] = snapshot
-            state["last_attempt"] = _attempt_payload(
-                status,
-                now,
-                run_id=run_id,
-                idempotency_key=str(snapshot.get("idempotency_key") or ""),
-                started_at=started_at,
-            )
-            _write_state(factor_id, state)
+            return state
+        if not _store.owns_attempt(db, factor_id, run_id):
+            return state
+        accepted, status, revision = _publication_plan(
+            factor_id, profile, load_profile(factor_id), snapshot, state
+        )
+        if revision is not None:
+            snapshot["input_revision"] = revision
+            snapshot["idempotency_key"] = _idempotency_key(factor_id, profile, snapshot)
+        if accepted:
+            _store.publish(db, factor_id, snapshot)
+            state["current"] = snapshot
+        state["last_attempt"] = _attempt_payload(
+            status,
+            now,
+            run_id=run_id,
+            idempotency_key=str(snapshot.get("idempotency_key") or ""),
+            started_at=started_at,
+        )
+        _store.write_attempt(db, factor_id, state["last_attempt"])
     return state
 
 
@@ -548,40 +507,37 @@ def _record_failure(
     started_at: str | None = None,
 ) -> dict[str, Any]:
     logger.exception("Factor tracking refresh failed: {}", factor_id)
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "failed",
         now,
         str(exc),
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _begin_attempt(factor_id: str, run_id: str, now: datetime.datetime) -> str:
     started_at = now.isoformat()
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "running",
         now,
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
+    _store.record(factor_id, attempt)
     return started_at
 
 
 def _source_unavailable(factor_id: str, now: datetime.datetime) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "source_unavailable",
         now,
         "raw source versions unavailable; refusing to verify freshness",
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _check_cancel(should_cancel: Any) -> None:
@@ -596,23 +552,21 @@ def _record_cancelled(
     run_id: str = "",
     started_at: str | None = None,
 ) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "cancelled",
         now,
         "run cancelled",
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _disabled_attempt(factor_id: str, now: datetime.datetime) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload("disabled", now)
-    _write_state(factor_id, state)
-    return state
+    attempt = _attempt_payload("disabled", now)
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _refresh_attempt(context: _RefreshContext) -> dict[str, Any]:
@@ -627,10 +581,8 @@ def _refresh_attempt(context: _RefreshContext) -> dict[str, Any]:
         snapshot = _build_snapshot(
             context.factor_id,
             context.profile,
-            panel,
-            data_cutoff,
+            TrackingPanel(panel, data_cutoff, days),
             context.now,
-            days,
             context.source,
             context.source_revision,
         )
@@ -714,12 +666,6 @@ def _begin_group_runs(
     return runs
 
 
-def _load_group_panel(
-    profile: TrackingProfile, now: datetime.datetime
-) -> tuple[Any, datetime.date, tuple[datetime.date, ...]]:
-    return _load_panel(profile, now.date())
-
-
 def _fail_group(
     current: list[TrackingProfile],
     runs: dict[str, tuple[str, str]],
@@ -734,9 +680,7 @@ def _fail_group(
 def _refresh_group_factor(
     profile: TrackingProfile,
     run: tuple[str, str],
-    panel: Any,
-    data_cutoff: datetime.date,
-    days: tuple[datetime.date, ...],
+    batch: TrackingPanel,
     now: datetime.datetime,
     source: dict[str, Any],
     source_revision: int,
@@ -745,21 +689,13 @@ def _refresh_group_factor(
 ) -> bool:
     run_id, started_at = run
     try:
-        snapshot = _build_snapshot(
-            profile.factor_id, profile, panel, data_cutoff, now, days, source, source_revision
+        snapshot = _build_snapshot(profile.factor_id, profile, batch, now, source, source_revision)
+        state = _publish_snapshot(
+            profile.factor_id, profile, snapshot, now, run_id, started_at, fence=fence
         )
     except Exception as exc:
         _record_failure(profile.factor_id, now, exc, run_id=run_id, started_at=started_at)
         return False
-    state = _publish_snapshot(
-        profile.factor_id,
-        profile,
-        snapshot,
-        now,
-        run_id,
-        started_at,
-        fence=fence,
-    )
     return state.get("current") is snapshot
 
 
@@ -792,6 +728,7 @@ def _run_group(
     checkpoint: Any,
     fence: Any = None,
 ) -> None:
+    batch = TrackingPanel(panel, data_cutoff, days)
     for index, profile in enumerate(current):
         if callable(should_cancel) and should_cancel():
             _cancel_group(current[index:], runs, now)
@@ -799,9 +736,7 @@ def _run_group(
         _refresh_group_factor(
             profile,
             runs[profile.factor_id],
-            panel,
-            data_cutoff,
-            days,
+            batch,
             now,
             source,
             source_revision,
@@ -818,7 +753,14 @@ def _refresh_group(
     should_cancel: Any = None,
     checkpoint: Any = None,
     fence: Any = None,
-) -> None:
+    force: bool = True,
+) -> list[str]:
+    """Refresh one panel group and return the factors actually recomputed.
+
+    ``force=True`` recomputes every selected factor (explicit user action).
+    ``force=False`` is the automatic/resume path: it computes only factors
+    whose stored snapshot is missing, failed or stale, missing ones first.
+    """
     if dispatch_panel_groups(
         factor_ids,
         lookback,
@@ -826,42 +768,50 @@ def _refresh_group(
         should_cancel=should_cancel,
         checkpoint=checkpoint,
         fence=fence,
+        force=force,
     ):
-        return
+        return []
     now = market_now()
     current = _active_profiles(factor_ids, lookback)
     if not current:
-        return
-    runs = _begin_group_runs(current, now)
+        return []
     source = _group_source(current, now)
     if source is None:
-        return
-    active_ids = [profile.factor_id for profile in current]
+        return []
+    revision = _manifest_revision()
+    # Automatic and resumed runs only compute what is missing or stale; an
+    # explicit recompute (``force``) still refreshes every selected factor.
+    pending = [profile for profile in current if force or not is_current(profile, source, revision)]
+    if not pending:
+        return []
+    pending = refresh_order(pending)
+    runs = _begin_group_runs(pending, now)
     try:
         _check_cancel(should_cancel)
-        panel, data_cutoff, days = _load_group_panel(current[0], now)
+        panel_data = _load_panel(pending[0], now.date())
     except InterruptedError:
-        _cancel_group(current, runs, now)
+        _cancel_group(pending, runs, now)
         raise
     except Exception as exc:
-        _fail_group(current, runs, now, exc)
-        return
+        _fail_group(pending, runs, now, exc)
+        return []
     if callable(checkpoint):
-        checkpoint("panel", {"factors": active_ids, "rows": panel.height})
+        checkpoint(
+            "panel", {"factors": [p.factor_id for p in pending], "rows": panel_data[0].height}
+        )
     _run_group(
-        current,
+        pending,
         runs,
-        panel,
-        data_cutoff,
-        days,
+        *panel_data,
         now,
         source,
-        _manifest_revision(),
+        revision,
         should_cancel,
         checkpoint,
         fence,
     )
-    _requeue_group(source, active_ids)
+    _requeue_group(source, [p.factor_id for p in current])
+    return [profile.factor_id for profile in pending]
 
 
 def _cancel_group(
@@ -882,14 +832,19 @@ def _take_pending(factor_ids: list[str]) -> list[str]:
 
 
 def _release_pending(factor_ids: list[str]) -> None:
+    from quantide.service.factor_tracking_worker import enqueue as _enqueue
+
     for factor_id in _take_pending(factor_ids):
-        trigger_refresh(factor_id)
+        # This is automatic follow-up work: recompute only what the advanced
+        # source actually invalidated instead of restarting the whole group.
+        _enqueue([factor_id], lookback=load_profile(factor_id).lookback, force=False)
 
 
-def trigger_refresh(factor_id: str) -> bool:
+def trigger_refresh(factor_id: str, *, force: bool = True) -> bool:
+    """Explicit per-factor recompute (UI button, profile change or reset)."""
     from quantide.service.factor_tracking_worker import trigger_refresh as _trigger
 
-    return _trigger(factor_id)
+    return _trigger(factor_id, force=force)
 
 
 def cancel_refresh(factor_id: str) -> bool:
@@ -898,12 +853,24 @@ def cancel_refresh(factor_id: str) -> bool:
     return _cancel(factor_id)
 
 
-def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
+def trigger_refresh_all(
+    should_stop: Callable[[], bool] | None = None, *, force: bool = True
+) -> int:
+    """Refresh every trackable factor.
+
+    ``force`` preserves an explicit recompute; automatic schedules and resumed
+    catch-up pass ``force=False`` so finished factors are not recomputed.
+    """
     from quantide.service.factor_tracking_worker import (
         trigger_refresh_all as _trigger_all,
     )
 
-    return _trigger_all(should_stop)
+    return _trigger_all(should_stop, force=force)
+
+
+def scheduled_refresh() -> int:
+    """Daily automatic catch-up: only missing or stale factors are recomputed."""
+    return trigger_refresh_all(force=False)
 
 
 def _recover_interrupted() -> None:
@@ -911,35 +878,27 @@ def _recover_interrupted() -> None:
 
     recover()
     for factor_id in all_factor_ids():
-        state = load_state(factor_id)
+        state = _load_summary_state(factor_id)
         attempt = state.get("last_attempt")
         if isinstance(attempt, dict) and attempt.get("status") == "running":
             interrupted = dict(attempt)
             interrupted["status"] = "interrupted"
-            state["last_attempt"] = interrupted
-            _write_state(factor_id, state)
+            _store.record(factor_id, interrupted)
 
 
 def _needs_backfill() -> bool:
+    from quantide.service.factor_tracking_summary import tracking_summary
+
     for factor_id in all_factor_ids():
         profile = load_profile(factor_id)
         if not profile.enabled:
             continue
-        view = tracking_view(factor_id)
+        view = tracking_summary(factor_id)
         if view.status != "normal":
             return True
         if isinstance(view.current, dict) and _config_changed(profile, view.current):
             return True
     return False
-
-
-def _warm_summaries() -> None:
-    """Migrate large snapshots to compact overview files before serving."""
-    for factor_id in all_factor_ids():
-        try:
-            _load_summary_state(factor_id)
-        except Exception as exc:
-            logger.warning("因子跟踪摘要预热失败 {}: {}", factor_id, exc)
 
 
 def _startup_catch_up(stop: threading.Event | None = None) -> None:
@@ -956,7 +915,7 @@ def _startup_catch_up(stop: threading.Event | None = None) -> None:
         if stop is not None and stop.is_set():
             return
         if _needs_backfill() and not (stop is not None and stop.is_set()):
-            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None)
+            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None, force=False)
     except Exception as exc:
         logger.warning("因子跟踪启动补查失败: {}", exc)
 

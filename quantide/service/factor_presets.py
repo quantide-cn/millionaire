@@ -15,6 +15,7 @@ from quantide.audit.models import canonical_hash
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import atomic_path, write_json
 from quantide.core.market_time import market_now
+from quantide.factors.alpha import FEATURE_COLS
 from quantide.factors.registry import (
     all_factor_ids,
     cross_interval_alignment_rule,
@@ -67,40 +68,116 @@ def _strategy_class(strategy_id: str) -> Any:
     raise ValueError(f"未知策略: {strategy_id}")
 
 
+_BUILTIN_STRATEGIES: dict[str, Any] | None = None
+
+#: Classes that were once the canonical object for a shipped strategy name.
+#: A reload replaces the class object in its module; callers that imported the
+#: previous object before the reload must still be recognised as built-ins.
+#: User subclasses and same-named lookalikes were never in this set.
+_BUILTIN_CLASS_HISTORY: dict[str, set[Any]] = {}
+
+#: Canonical map of a built-in strategy class name to ``(module, attribute)``.
+#: The registry resolves each entry at read time so a reloaded shipped module is
+#: reflected by identity.  This is the single source of truth other modules
+#: import instead of re-listing the built-ins.
+BUILTIN_STRATEGY_MODULES: dict[str, tuple[str, str]] = {
+    "LightGBM1DStrategy": ("quantide.strategies.example.lightgbm_1d", "LightGBM1DStrategy"),
+    "LightGBM30mStrategy": ("quantide.strategies.example.lightgbm_30m", "LightGBM30mStrategy"),
+    "LightGBM1MStrategy": ("quantide.strategies.example.lightgbm_1m", "LightGBM1MStrategy"),
+    "MonthlyMAStrategy": ("quantide.strategies.example.monthly_ma", "MonthlyMAStrategy"),
+    "DualMAStrategy": ("quantide.strategies.example.dual_ma", "DualMAStrategy"),
+    "Rule30mStrategy": ("quantide.strategies.templates.rule_30m", "Rule30mStrategy"),
+    "RuleRotationStrategy": (
+        "quantide.strategies.templates.rule_rotation",
+        "RuleRotationStrategy",
+    ),
+}
+
+
+def _remember_builtin_classes(classes: dict[str, Any]) -> None:
+    """Record each resolved class as a valid canonical object for its name."""
+    for name, strategy_class in classes.items():
+        if isinstance(strategy_class, type):
+            _BUILTIN_CLASS_HISTORY.setdefault(name, set()).add(strategy_class)
+
+
+def _remember_module_classes(module: Any) -> None:
+    """Record a shipped module's current classes before discovery reloads it.
+
+    ``importlib.reload`` keeps the module object but replaces its classes, so a
+    class imported earlier (``from ... import DualMAStrategy``) stops being the
+    registry's object.  Calling this immediately before the reload preserves
+    those exact objects as canonical for their names.  Classes from any other
+    module are ignored, so user subclasses are never recorded.
+    """
+    module_name = getattr(module, "__name__", "")
+    for name, (expected_module, attribute) in BUILTIN_STRATEGY_MODULES.items():
+        if module_name != expected_module:
+            continue
+        strategy_class = getattr(module, attribute, None)
+        if isinstance(strategy_class, type):
+            _BUILTIN_CLASS_HISTORY.setdefault(name, set()).add(strategy_class)
+
+
+def _was_builtin_class(strategy_class: object) -> bool:
+    """Whether ``strategy_class`` is, or was, the canonical object of a built-in.
+
+    The registry is refreshed first, so a reloaded module's current class is
+    canonical.  An object captured before that reload remains trusted only if
+    the registry itself recorded it; a user subclass or spoofed class was never
+    recorded and therefore still fails closed.
+    """
+    _builtin_strategies()
+    return any(strategy_class in history for history in _BUILTIN_CLASS_HISTORY.values())
+
+
+def _resolve_builtin_sources() -> dict[str, Any]:
+    """Import each built-in module and read its current class object."""
+    import importlib
+
+    resolved = {
+        name: getattr(importlib.import_module(module_name), attribute)
+        for name, (module_name, attribute) in BUILTIN_STRATEGY_MODULES.items()
+    }
+    _remember_builtin_classes(resolved)
+    return resolved
+
+
 def _builtin_strategy_map() -> dict[str, Any]:
     """Return the built-in classes the CLI can check and list, by class name.
 
     Resolution used to special-case ``LightGBM1DStrategy`` only, so a backtest
     of any other built-in strategy could not be gated by its own identity.
     """
-    from quantide.strategies.example.dual_ma import DualMAStrategy
-    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
-    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
-    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
-    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
-    from quantide.strategies.templates.rule_30m import Rule30mStrategy
-    from quantide.strategies.templates.rule_rotation import RuleRotationStrategy
-
-    classes = (
-        LightGBM1DStrategy,
-        LightGBM30mStrategy,
-        LightGBM1MStrategy,
-        MonthlyMAStrategy,
-        DualMAStrategy,
-        Rule30mStrategy,
-        RuleRotationStrategy,
-    )
-    return {cls.__name__: cls for cls in classes}
-
-
-_BUILTIN_STRATEGIES: dict[str, Any] | None = None
+    return _resolve_builtin_sources()
 
 
 def _builtin_strategies() -> dict[str, Any]:
-    """Import the built-in classes once; lazily, to keep import order free."""
+    """Return the built-in classes, refreshed if a shipped module was reloaded.
+
+    ``StrategyLoader`` may ``importlib.reload`` a shipped module.  Reload keeps
+    the module object but replaces the class objects it holds, so the cached
+    registry would otherwise point at stale classes and a freshly loaded
+    legitimate built-in would fail the ``is``/``issubclass`` identity checks the
+    deploy and qualification gates rely on.  Whenever a source's live attribute
+    no longer matches the cache, the registry is rebuilt from the live modules.
+    Identity stays strict (a reloaded built-in becomes the registry's object
+    again; a same-named user class is still a different object).
+    """
     global _BUILTIN_STRATEGIES
+    import importlib
+
     if _BUILTIN_STRATEGIES is None:
-        _BUILTIN_STRATEGIES = _builtin_strategy_map()
+        _BUILTIN_STRATEGIES = _resolve_builtin_sources()
+        return _BUILTIN_STRATEGIES
+    stale = False
+    for name, (module_name, attribute) in BUILTIN_STRATEGY_MODULES.items():
+        module = importlib.import_module(module_name)
+        if getattr(module, attribute) is not _BUILTIN_STRATEGIES.get(name):
+            stale = True
+            break
+    if stale:
+        _BUILTIN_STRATEGIES = _resolve_builtin_sources()
     return _BUILTIN_STRATEGIES
 
 
@@ -358,10 +435,11 @@ def list_presets(*, validate: bool = False) -> list[FactorPreset]:
 
 def delete_preset(preset_id: str) -> bool:
     path = _path(preset_id)
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    with FileLock(str(path) + ".lock", timeout=30):
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
 
 
 def clone_preset(source_id: str, target_id: str, name: str | None = None) -> FactorPreset:
@@ -420,17 +498,9 @@ EXAMPLE_PRESETS: tuple[ExamplePreset, ...] = (
         preset_id="ml_stock_selection_daily",
         name="机器学习选股",
         description=(
-            "通用日线选股示例：用一组覆盖趋势、量价与反转的默认因子训练模型，"
-            "按预测分数排序。周期为日线；可替换成自己的因子后重新回测。"
+            "用全部内置日线因子训练模型，按预测分数选股。可另存为自己的组合，调整因子后重新回测。"
         ),
-        features=(
-            "ma20_slope",
-            "ma10_slope",
-            "bias_20",
-            "rs_board_20d",
-            "rev_5d_shrink_vol",
-            "clv_money_flow",
-        ),
+        features=tuple(FEATURE_COLS),
     ),
     ExamplePreset(
         preset_id="momentum_trend_reversal",
@@ -483,9 +553,42 @@ def create_factor_combination(
     with FileLock(str(path) + ".lock", timeout=30):
         if path.exists():
             raise ValueError(f"组合 ID 已存在: {preset_id}")
-        with atomic_path(path) as temporary:
-            temporary.write_text(json.dumps(preset.as_dict(), ensure_ascii=False), encoding="utf-8")
+        _write_combination(path, preset)
     return preset
+
+
+def _write_combination(path: Path, preset: FactorPreset) -> None:
+    """Caller holds the file lock across the compare and the atomic write."""
+    with atomic_path(path) as temporary:
+        payload = json.dumps(preset.as_dict(), ensure_ascii=False, allow_nan=False)
+        temporary.write_text(payload, encoding="utf-8")
+
+
+def update_factor_combination(
+    preset_id: str, name: str, features: list[str], expected_hash: str
+) -> FactorPreset:
+    """Change only the display name and selection, preserving CLI settings and order."""
+    path = _path(preset_id)
+    if any(item.preset_id == preset_id for item in EXAMPLE_PRESETS):
+        raise ValueError("内置示例只读，请先复制。")
+    if not name.strip():
+        raise ValueError("请输入组合显示名")
+    with FileLock(str(path) + ".lock", timeout=30):
+        current = load_preset(preset_id, validate=False)
+        if current.preset_id != preset_id or current.compute_hash() != expected_hash:
+            raise ValueError("组合已被修改，请重新打开后再编辑。")
+        # Checkbox order follows the picker tabs, not the saved training column order.
+        kept = [key for key in current.features if key in features]
+        updated = validate_preset(
+            replace(
+                current,
+                name=name.strip(),
+                features=tuple(dict.fromkeys(kept + features)),
+                updated_at=market_now().isoformat(),
+            )
+        )
+        _write_combination(path, updated)
+        return updated
 
 
 def resolve_preset_selection(selection: str) -> FactorPreset:
@@ -572,5 +675,6 @@ __all__ = [
     "save_example_preset",
     "save_preset",
     "strategy_interval",
+    "update_factor_combination",
     "validate_preset",
 ]

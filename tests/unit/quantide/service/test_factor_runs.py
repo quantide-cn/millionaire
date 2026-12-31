@@ -97,6 +97,37 @@ def test_enqueue_dedupes_same_input_and_supersedes_older(tmp_path) -> None:
     assert statuses[newer[0]] == PENDING
 
 
+def _automatic(store: FactorRunStore, factors=("bias_5",), revision: int = 0):
+    return store.enqueue(
+        factors,
+        lookback="3y",
+        profile_revisions={factor: 0 for factor in factors},
+        source_revision=revision,
+        source_versions={"source_market_version": f"m{revision}"},
+        budget=RunBudget(),
+        force=False,
+    )
+
+
+def test_automatic_enqueue_does_not_cancel_explicit_recompute(tmp_path) -> None:
+    store = _store(tmp_path)
+    explicit = _enqueue(store)
+    assert len(explicit) == 1
+
+    assert _automatic(store) == []
+    assert store.get(explicit[0]).status == PENDING
+
+
+def test_automatic_enqueue_still_supersedes_stale_automatic_runs(tmp_path) -> None:
+    store = _store(tmp_path)
+    first = _automatic(store)
+    assert len(first) == 1
+
+    newer = _automatic(store, revision=1)
+    assert len(newer) == 1
+    assert store.get(first[0]).status == "superseded"
+
+
 def test_owns_fences_released_or_foreign_owners(tmp_path) -> None:
     store = _store(tmp_path)
     run_id = _enqueue(store)[0]
@@ -167,23 +198,105 @@ def test_worker_executes_and_stops(tmp_path) -> None:
     assert run_id
 
 
-def test_worker_cancellation_and_timeout(tmp_path) -> None:
+@pytest.mark.parametrize("action", ["claim", "recover", "release", "cancel_after_expiry"])
+def test_cancelled_run_never_reenters_queue(tmp_path, action) -> None:
     store = _store(tmp_path)
-    _enqueue(store)
+    run_id = _enqueue(store)[0]
+    budget = RunBudget(max_attempts=2)
+    assert store.claim("a", budget=budget)
+    if action != "cancel_after_expiry":
+        assert store.request_cancel(run_id)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE factor_runs SET lease_until = 0 WHERE run_id = ?", (run_id,))
+    assert not store.finish(run_id, "a", SUCCEEDED)
+    assert not store.touch(run_id, "a", 60)
+    assert not store.checkpoint(run_id, "a", phase="late", checkpoint={}, lease_seconds=60)
+    if action == "recover":
+        assert store.recover() == 1
+    elif action == "release":
+        assert store.release_owner("a") == 1
+    elif action == "cancel_after_expiry":
+        assert store.request_cancel(run_id)
+    else:
+        assert store.claim("b", budget=budget) is None
+    run = store.get(run_id)
+    assert run.status == CANCELLED and run.finished_at and run.attempt == 1
+    assert store.claim("b", budget=budget) is None
+    assert not store.set_result(run_id, {"late": True}, owner="a")
+
+
+def test_cancel_request_fences_inflight_result(tmp_path) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    assert store.claim("a", budget=RunBudget())
+    assert store.request_cancel(run_id)
+    assert not store.set_result(run_id, {"late": True}, owner="a")
+    assert store.finish(run_id, "a", SUCCEEDED)
+    assert store.get(run_id).status == CANCELLED
+
+
+def test_sibling_reclaim_fences_the_previous_executor(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    first, second, release = threading.Event(), threading.Event(), threading.Event()
+    owners = []
+
+    def execute(run, cancel, checkpoint):
+        owners.append(run.owner)
+        (first if run.attempt == 1 else second).set()
+        release.wait(10)
+        return SUCCEEDED
+
+    # Simulate a lost heartbeat without relying on machine load or a short sleep.
+    monkeypatch.setattr("quantide.service.factor_runs._heartbeat_loop", lambda *_: None)
+    worker = FactorRunWorker(store, execute, concurrency=2, poll_seconds=0.01)
+    worker.start()
+    try:
+        assert first.wait(5)
+        with sqlite3.connect(store.path) as connection:
+            connection.execute("UPDATE factor_runs SET lease_until = 0 WHERE run_id = ?", (run_id,))
+        assert second.wait(5)
+        assert owners[0] != owners[1]
+        assert not store.finish(run_id, owners[0], CANCELLED)
+        assert not store.set_result(run_id, {"late": True}, owner=owners[0])
+        assert store.owns(run_id, owners[1])
+    finally:
+        release.set()
+        worker.stop()
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["request", "timeout"])
+def test_worker_cancellation_and_timeout(tmp_path, explicit) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    entered = threading.Event()
+    interrupted = threading.Event()
 
     def executor(run, cancel, checkpoint):
-        while not cancel.is_set():
-            time.sleep(0.005)
+        entered.set()
+        if not cancel.wait(5):
+            raise AssertionError("worker never signalled cancellation")
+        interrupted.set()
         raise InterruptedError
 
-    budget = RunBudget(max_seconds=0.05, lease_seconds=0.05)
+    # Lease expiry is covered by test_cancelled_run_never_reenters_queue.
+    # Keep ownership stable so the two independent cancellation paths are observable.
+    budget = RunBudget() if explicit else RunBudget(max_seconds=0.05)
     worker = FactorRunWorker(store, executor, budget=budget, poll_seconds=0.01)
     worker.start()
-    assert _wait(lambda: store.list_runs()[0].status == RUNNING)
-    run = store.list_runs()[0]
-    store.request_cancel(run.run_id)
-    assert _wait(lambda: store.list_runs()[0].status == CANCELLED)
-    worker.stop()
+    try:
+        assert entered.wait(5)
+        if explicit:
+            assert store.get(run_id).status == RUNNING
+            assert not interrupted.is_set()
+            assert store.request_cancel(run_id)
+        assert interrupted.wait(5)
+        assert _wait(lambda: store.get(run_id).status == CANCELLED)
+        run = store.get(run_id)
+        assert run.cancel_requested is explicit
+        assert run.attempt == 1 and run.finished_at
+    finally:
+        worker.stop()
 
 
 def test_late_owner_cannot_publish_after_release(tmp_path) -> None:
@@ -380,6 +493,8 @@ def test_tracking_executor_runs_in_isolation(monkeypatch) -> None:
     assert calls
     assert calls[0][0] is factor_tracking_worker._tracking_target
     assert calls[0][1] == (run,)
+    assert calls[0][2]["timeout"] == factor_tracking_worker.BUDGET.max_seconds == 3600
+    assert RunBudget().max_seconds == 900
 
 
 def test_worker_exits_when_its_store_directory_is_gone(tmp_path) -> None:

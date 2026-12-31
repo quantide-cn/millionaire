@@ -56,6 +56,12 @@ python -m unittest discover -s tests/quality -v
 
 运行 `python -m scripts.artifact_paths` 查看产物根目录，使用 `--run` 自动配置工具缓存与覆盖率数据路径；完整约定见[仓库布局](project-layout.md)。根目录生成物也属于质量门禁。
 
+七个 CE 内置策略的按需数值回归另见[内置策略数值回归](builtin-strategy-regression.md)：只有独立预期与真实回测逐项匹配才能报告该场景通过，不能用风洞、历史报告或两次相同的生产输出替代。
+
+### 内置因子发布门禁
+
+单元测试遍历 `FEATURE_COLS` 和 `MINUTE_FACTOR_IDS`，用离线样本执行真实因子风洞；逐项要求 `PASS`，分钟因子还必须有冷、热两个分支的扰动证据。任一失败或证据不足都不能发布。因子实现或风洞代码变更时，先运行 `tests/unit/quantide/audit/test_builtin_release.py` 和 `tests/unit/quantide/factors/test_minute_plugin_discovery.py`。确认每个因子通过并审查实现变更后，才可用校验给出的摘要更新 `quantide/service/factor_qualification.py` 中的 `_RELEASE_DIGEST`，再完整重跑。该摘要用于展示发布验证，不向用户本地风洞账本写入任何记录。
+
 ## 日常 CI
 
 `.github/workflows/ci.yml` 是 PR、分支 push、手工及 release 共用入口：
@@ -63,7 +69,7 @@ python -m unittest discover -s tests/quality -v
 1. `quality`：安装精确版本的工具，运行门禁反例，执行完整生产质量扫描、`python -m mypy quantide` 类型检查、严格构建用户文档并执行 `python -m scripts.artifact_paths --check-layout` 根目录布局校验。
 2. `tests (ubuntu-latest)`、`tests (macos-latest)`、`tests (windows-latest)`：Python 3.13，构建 wheel/sdist 并验证 CE 内容，安装构建的 wheel 和 ML extra，在源码目录之外检查已安装 CLI/应用，再运行全部单元测试及 80% 覆盖率门禁。macOS 安装 LightGBM 所需的 OpenMP。三个平台不互相提前取消。Windows 全量单测与两条真实 CLI 旅程的 job 总预算为 45 分钟；单测 60 秒、旅程 300 秒和子 CLI 120 秒的独立期限仍分别执行。
 3. `acceptance`：运行 `python -m scripts.run_v05_acceptance`，在同一命令下以 `--strict-markers --runxfail --disable-socket` 执行全部 v0.5 AC 绑定节点与 CE `release_gate` e2e 测试（`synthetic_assets_dir` 实时生成合成行情夹具，要求 0 skip），随后通过 `scripts.check_test_results` 解析 JUnit（拒绝空执行、失败、错误、skip 和 xfail）并输出 `acceptance-matrix.json` 校验 `v05` scope 共 81 项 / 79 项有效全数覆盖（`AC-5224` 撤销、`AC-5325` 延至 v0.6）且 `release_ready == True`。
-4. `installers / installer (...)`：分别构建并实际验收 `macos-arm64`、`ubuntu-amd64`、`windows-x64` 安装包。macOS 仅支持 Apple Silicon，不再构建 Intel 包。
+4. `installers / installer (...)`：分别构建并实际验收 `macos-arm64`、`ubuntu-amd64`、`windows-x64` 安装包。macOS 仅支持 Apple Silicon，不再构建 Intel 包；macOS 同时构建双击安装的 `.pkg` 与脚本安装的 `.tar.gz`，两个产物分别执行完整的安装、重启恢复、覆盖升级与卸载保留数据验收。
 
 `.github/workflows/docs.yml` 在 `main`/`master` push 或手动触发时严格构建文档并部署 GitHub Pages。站点构建必须自包含，不依赖外部字体主机；分支文档未合并到默认分支前不会自动上线。
 

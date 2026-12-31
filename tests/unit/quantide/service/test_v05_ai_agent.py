@@ -387,9 +387,32 @@ def test_cancel_before_request_holder_is_ready_is_retried() -> None:
     assert not worker.is_alive()
 
 
-def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) -> None:
-    import time
+def _run_superseding_round(session_id, started, release):
+    # Keep the old executor blocked until the new round commits. Reading
+    # mid-transaction can raise SQLITE_LOCKED on a shared memory database.
+    threads = []
 
+    def start(text):
+        with ai_agent._ACTIVE_LOCK:
+            ai_agent.start_agent_round(session_id, text, _config())
+            threads.append(ai_agent._ROUND_THREADS[session_id])
+
+    try:
+        start("old")
+        assert started.wait(3)
+        start("new")
+        threads[1].join(3)
+        assert not threads[1].is_alive()
+        assert threads[0].is_alive()
+        assert (get_session(session_id) or {}).get("status") == "completed"
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(3)
+    assert not any(thread.is_alive() for thread in threads)
+
+
+def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) -> None:
     ensure_ai_studio_tables()
     session = create_session("round identity")
     session_id = session["session_id"]
@@ -416,18 +439,7 @@ def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) 
     monkeypatch.setattr(ai_agent, "execute_tool", execute)
     register_transport(session_id, httpx.MockTransport(handler))
     try:
-        ai_agent.start_agent_round(session_id, "old", _config())
-        assert started.wait(3)
-        ai_agent.start_agent_round(session_id, "new", _config())
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if (get_session(session_id) or {}).get("status") == "completed":
-                break
-            time.sleep(0.01)
-        assert (get_session(session_id) or {}).get("status") == "completed"
-        release.set()
-        time.sleep(0.3)
-
+        _run_superseding_round(session_id, started, release)
         assert (get_session(session_id) or {}).get("status") == "completed"
         assert (get_session(session_id) or {}).get("active_factor_id") is None
         cards = latest_assistant_cards(session_id)
@@ -442,18 +454,13 @@ def test_superseded_round_cannot_persist_late_start(db, monkeypatch) -> None:
     session_id = create_session("late start")["session_id"]
     started = threading.Event()
     release = threading.Event()
-    finished = threading.Event()
     real_run = ai_agent.run_agent_round
 
     def delayed(session_id, user_text, *args, **kwargs):
         if user_text == "old":
             started.set()
             assert release.wait(5)
-        try:
-            return real_run(session_id, user_text, *args, **kwargs)
-        finally:
-            if user_text == "old":
-                finished.set()
+        return real_run(session_id, user_text, *args, **kwargs)
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return _tool_response([], "NEW COMPLETED")
@@ -463,16 +470,7 @@ def test_superseded_round_cannot_persist_late_start(db, monkeypatch) -> None:
     try:
         with monkeypatch.context() as patch:
             patch.setattr(ai_agent, "run_agent_round", delayed)
-            ai_agent.start_agent_round(session_id, "old", _config())
-            assert started.wait(3)
-            ai_agent.start_agent_round(session_id, "new", _config())
-            deadline = __import__("time").monotonic() + 3
-            while __import__("time").monotonic() < deadline:
-                if (get_session(session_id) or {}).get("status") == "completed":
-                    break
-                __import__("time").sleep(0.01)
-            release.set()
-            assert finished.wait(2)
+            _run_superseding_round(session_id, started, release)
 
         stored = get_session(session_id) or {}
         assert stored.get("status") == "completed"
@@ -763,6 +761,7 @@ def test_agent_reports_invalid_wind_status_without_spending_repair_budget(db, mo
 
     assert result["status"] == "failed"
     assert "不消耗自动修复轮次" in result["content"]
+    assert "插件文件" not in result["content"] and "运行环境" not in result["content"]
     assert calls == 2
     stages = [card["stage"] for card in latest_assistant_cards(session["session_id"])]
     assert "repair" not in stages
@@ -1050,3 +1049,241 @@ def test_shutdown_never_joins_a_round_thread_that_has_not_started(db) -> None:
         with ai_agent._ACTIVE_LOCK:
             ai_agent._ACTIVE.pop(session_id, None)
             ai_agent._ROUND_THREADS.pop(session_id, None)
+
+
+def test_legacy_memory_retry_never_edits_code_or_calls_model(db, monkeypatch):
+    session_id = create_session("缩量反转")["session_id"]
+    append_message(
+        session_id,
+        "assistant",
+        "预算不足",
+        step_cards=[
+            {
+                "stage": "wind_tunnel",
+                "factor_id": "vol_shrink",
+                "budget_limited": True,
+                "status_text": "FAIL",
+            }
+        ],
+    )
+    append_message(session_id, "assistant", "没有改动", step_cards=[{"stage": "understand"}])
+    monkeypatch.setenv("QUANTIDE_FACTOR_PLUGIN_MEMORY_MB", "4100")
+    system = ai_agent._round_messages(session_id, "检查")[0]["content"]
+    assert "vol_shrink" in system and "4100 MiB" in system
+    called = []
+
+    def tool(name, args, cancel):
+        assert args["factor_id"] == "vol_shrink"
+        called.append(name)
+        if name == "run_factor_wind_tunnel":
+            return {"ok": True, "status": "PASS"}
+        return {"ok": True, "results": [{"holding_days": 1}]}
+
+    monkeypatch.setattr(ai_agent, "_execute", tool)
+    monkeypatch.setattr(
+        ai_agent.AIChatClient, "chat", lambda *a, **kw: pytest.fail("model request")
+    )
+    result = run_agent_round(session_id, "重新运行风洞", _config(), retry_wind=True)
+    assert called == ["run_factor_wind_tunnel", "run_factor_ic_study"]
+    assert (
+        result["status"] == "completed"
+        and get_session(session_id)["active_factor_id"] == "vol_shrink"
+    )
+
+
+@pytest.mark.parametrize("ic_ok", [True, False])
+def test_workflow_deadline_after_full_wind_and_ic_preserves_evidence(db, monkeypatch, ic_ok):
+    from types import SimpleNamespace
+
+    session_id = create_session("完整耗时计算")["session_id"]
+    now = [0.0]
+    monkeypatch.setattr(ai_agent, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def tool(name, args, cancel):
+        if name == "run_factor_wind_tunnel":
+            now[0] = 298.0
+            return {"ok": True, "status": "PASS"}
+        now[0] = 318.0
+        return {"ok": ic_ok, "results": [{"holding_days": 1}] if ic_ok else []}
+
+    monkeypatch.setattr(ai_agent, "_execute", tool)
+    response = _tool_response([("run_factor_wind_tunnel", {"factor_id": "existing_factor"})])
+    register_transport(session_id, httpx.MockTransport(lambda req: response))
+    try:
+        result = run_agent_round(session_id, "重跑", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == ("completed" if ic_ok else "failed")
+    assert ("IC 研究已完成" in result["content"]) is ic_ok
+    assert get_session(session_id)["active_factor_id"] == "existing_factor"
+
+
+def test_background_phase_follows_real_round_and_clears_on_completion(db, monkeypatch):
+    key = create_session("工作阶段")["session_id"]
+    phases = []
+
+    def chat(self, messages, cancel):
+        phases.append(ai_agent.session_phase(key))
+        if len(phases) == 1:
+            return {
+                "tool_calls": [
+                    {
+                        "id": "wind",
+                        "function": {
+                            "name": "run_factor_wind_tunnel",
+                            "arguments": {"factor_id": "existing_factor"},
+                        },
+                    }
+                ]
+            }
+        return {"content": "完成"}
+
+    def execute(name, args, cancel):
+        phases.append(ai_agent.session_phase(key))
+        if name == "run_factor_wind_tunnel":
+            return {"status": "PASS", "ok": True}
+        return {"ok": True, "results": [{"holding_days": 1}]}
+
+    monkeypatch.setattr(ai_agent.AIChatClient, "chat", chat)
+    monkeypatch.setattr(ai_agent, "_execute", execute)
+    ai_agent.start_agent_round(key, "运行风洞", _config())
+    thread = ai_agent._ROUND_THREADS.get(key)
+    if thread:
+        thread.join(timeout=5)
+    assert not ai_agent.session_phase(key)
+    assert phases == ["思考中", "风洞校验中", "计算 IC 中", "思考中"]
+    assert get_session(key)["status"] == "completed"
+
+
+def test_quote_provider_keeps_real_model_failure_message(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    session_id = create_session("quote failure", artifact_kind="quote_provider")["session_id"]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed")
+
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session_id, "帮我找实时行情替代方案", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "failed"
+    assert "模型调用失败：" in result["content"]
+    assert "模型端点不可达" in result["content"]
+    assert "未生成并验证可写入" not in result["content"]
+    assert "未生成并验证可写入" not in str(latest_assistant_cards(session_id))
+    assert get_session(session_id)["status"] == "failed"
+
+
+def test_chat_client_unreachable_hint_detects_nested_errno_65() -> None:
+    from quantide.service.ai_chat_client import AIChatClient, AIClientError
+
+    inner = OSError(65, "No route to host")
+    wrapped = httpx.ConnectError("All connection attempts failed")
+    wrapped.__cause__ = inner
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise wrapped
+
+    client = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="http://192.168.1.20:11434/v1",
+            model="local",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(handler),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc:
+        client.chat([{"role": "user", "content": "hi"}])
+    assert exc.value.code == "unreachable"
+    assert "模型端点不可达" in str(exc.value)
+    assert "本地网络" in str(exc.value) and "MillionaireService" in str(exc.value)
+
+    plain = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="http://192.168.1.20:11434/v1",
+            model="local",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(
+            lambda _request: (_ for _ in ()).throw(
+                httpx.ConnectError("All connection attempts failed")
+            )
+        ),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc2:
+        plain.chat([{"role": "user", "content": "hi"}])
+    assert exc2.value.code == "unreachable"
+    assert "本地网络" in str(exc2.value)
+    remote = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="https://api.example.com/v1",
+            model="remote",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(
+            lambda _request: (_ for _ in ()).throw(
+                httpx.ConnectError("All connection attempts failed")
+            )
+        ),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc3:
+        remote.chat([{"role": "user", "content": "hi"}])
+    assert "本地网络" not in str(exc3.value)
+
+
+@pytest.mark.parametrize("only", [True, False])
+def test_qmt_verified_factor_scope_and_summary(db, monkeypatch, only):
+    session_id = create_session("五日收益")["session_id"]
+    calls = []
+    requests = []
+
+    def execute(name, args, cancel):
+        calls.append(name)
+        if name == "run_factor_wind_tunnel":
+            return {
+                "ok": True,
+                "factor_id": "ret5",
+                "status": "PASS",
+                "coverage": {"start": "2025-12-01", "end": "2026-12-29", "days": 263},
+            }
+        assert name == "run_factor_ic_study"
+        return {
+            "ok": True,
+            "study_id": "test-study",
+            "results": [{"holding_days": 1, "rank_ic": {"mean": 0.023}}],
+        }
+
+    def handler(req):
+        requests.append(json.loads(req.content)["messages"])
+        if len(requests) == 1:
+            return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ret5"})])
+        return _tool_response([], "未做 IC，风洞用 242 个交易日。")
+
+    monkeypatch.setattr(ai_agent, "_execute", execute)
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(
+            session_id,
+            "请运行因子风洞，给出真实结果，到此为止，不做策略。"
+            if only
+            else "帮我检验五日收益因子",
+            _config(),
+        )
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "completed"
+    assert calls == ["run_factor_wind_tunnel"] + ([] if only else ["run_factor_ic_study"])
+    assert "263" in result["content"] and "2025-12-01" in result["content"]
+    assert "242" not in result["content"]
+    if only:
+        assert len(requests) == 1
+    else:
+        assert "IC 研究已完成" in result["content"]
+        assert "test-study" in json.dumps(requests[-1])

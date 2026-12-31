@@ -28,7 +28,7 @@ from quantide.data.datasets.store import read_aux
 from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 from quantide.service import provider_service
 from quantide.service.provider_sync import SyncRefused, sync_provider
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, all_caps, write_dataset_parquet
 
 _PROVIDER = """
 import os
@@ -40,6 +40,10 @@ from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, Prov
 
 _HERE = pathlib.Path(__file__).resolve().parent
 MARKETS = tuple(os.environ.get("TEST_PROVIDER_MARKETS", "SH,SZ").split(","))
+import sys as _sys
+_sys.path.insert(0, str(os.environ["QUANTIDE_TEST_SUPPORT"]))
+from provider_fixture import all_caps as _all_caps
+capabilities = _all_caps(MARKETS)
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
@@ -53,7 +57,7 @@ def read(request: DatasetRequest) -> pl.DataFrame:
 
 PROVIDER_PLUGIN = ProviderPlugin(
     provider_id="good_st",
-    capabilities=(DatasetCapability(dataset="st_status", markets=MARKETS),),
+    capabilities=capabilities,
     read=read,
 )
 """
@@ -66,16 +70,21 @@ def env(tmp_path, monkeypatch):
     previous = set_app_config_dir_override(config)
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     monkeypatch.delenv("TEST_PROVIDER_MARKETS", raising=False)
+    import tests.support as _support
+    monkeypatch.setenv("QUANTIDE_TEST_SUPPORT", str(__import__("pathlib").Path(_support.__file__).parent))
     directory = config / "providers"
     directory.mkdir(parents=True)
-    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
-    (directory / "good_st.py").write_text(textwrap.dedent(_PROVIDER), encoding="utf-8")
+    for dataset in ("st_status", "bars:30m"):
+        write_dataset_parquet(directory, dataset, read_sample(dataset))
+    (directory / "good_st.py").write_text(
+        adapt_provider_source(textwrap.dedent(_PROVIDER), directory), encoding="utf-8"
+    )
     yield directory, market
     set_app_config_dir_override(previous)
 
 
 def _capabilities(markets=("SH", "SZ")) -> tuple[DatasetCapability, ...]:
-    return (DatasetCapability(dataset="st_status", markets=markets),)
+    return all_caps(markets)
 
 
 def _record(
@@ -405,3 +414,49 @@ def test_record_check_refuses_evidence_for_a_moved_sample_set(env):
         )
     assert load_registry().providers == {}
     _assert_registry_untouched()
+
+
+def test_accepted_differences_record_survives_reload_and_enables(env):
+    """ProviderRecord deserialises accepted_differences and stays backward compatible."""
+    from quantide.data.datasets.registry import USABLE_STATUSES
+    from quantide.data.datasets.registry import registry_path as _path
+
+    directory, _ = env
+    assert "ACCEPTED" in USABLE_STATUSES and "PASS" in USABLE_STATUSES
+    source_hash = source_hash_for(directory / "good_st.py")
+    caps = _capabilities()
+    digest = load_manifest().sample_digest
+    accepted = {
+        "fingerprint": provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=caps,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        "accepted_at": "2026-12-19T00:00:00+00:00",
+        "summary": {"minor_only": True, "diff_count": 1},
+    }
+    record_check(
+        provider_id="good_st",
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=accepted["fingerprint"],
+        status="ACCEPTED",
+        capabilities=caps,
+        accepted_differences=accepted,
+    )
+    record = load_registry().providers["good_st"]
+    assert record.status == "ACCEPTED"
+    assert record.accepted_differences == accepted
+    assert record.as_dict()["accepted_differences"]["fingerprint"] == accepted["fingerprint"]
+    assert _enable(directory) == "st_status|SH|-"
+    assert load_registry().enabled["st_status|SH|-"] == "good_st"
+    from quantide.data.datasets.readiness import source_gaps
+
+    assert source_gaps(load_registry(), "st_status", ("SH",)) == []
+    # Deterministic path used by the fixture.
+    assert _path().exists()

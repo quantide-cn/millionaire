@@ -3,15 +3,14 @@
 import json
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlencode
 
 import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
     H3,
     A,
-    Button,
     Div,
-    Form,
     Input,
     P,
     Script,
@@ -39,7 +38,10 @@ from quantide.service.factor_audit import (
     strict_attribution_binding,
 )
 from quantide.service.strategy_runtime import strategy_runtime_manager
+from quantide.web.components.pagination import PaginationBar, paginate_groups
 from quantide.web.layouts.main import MainLayout
+from quantide.web.pages.qualification_ui import verification_progress
+from quantide.web.pages.retest_notice import report_retest_notice
 from quantide.web.pages.strategy_format import (
     _format_number,
     _format_percent,
@@ -59,6 +61,7 @@ from quantide.web.pages.strategy_metrics import (
 )
 from quantide.web.pages.strategy_routes import (
     BACKTEST_REPORT_TABS,
+    POSITION_DAYS_PAGE_SIZE,
     TRADE_SORT_BUY_TIME,
     TRADE_SORT_DIRECTIONS,
     TRADE_SORT_RETURN,
@@ -76,20 +79,19 @@ from quantide.web.template_assets import render_asset
 from quantide.web.theme import ECHARTS_SRC
 
 
-def _trade_and_position_tables(
-    portfolio_id: str,
-    trade_sort: str,
-    trade_direction: str,
-    trade_page_param: int,
-) -> tuple[Any, Any]:
-    """Trade and position tables."""
+def _trade_table(portfolio_id: str, query_params: Mapping[str, str], page: int) -> Any:
+    trade_sort = str(query_params.get("sort") or "").strip()
+    if trade_sort not in {TRADE_SORT_BUY_TIME, TRADE_SORT_RETURN}:
+        trade_sort = ""
+    trade_direction = str(query_params.get("dir") or "asc").strip()
+    if trade_direction not in TRADE_SORT_DIRECTIONS:
+        trade_direction = "asc"
     trade_pair_rows = _build_trade_pair_rows(portfolio_id)
     trade_pair_rows = _sort_trade_pair_rows(trade_pair_rows, trade_sort, trade_direction)
     trade_pair_rows, trade_page, trade_total_pages, trade_total = _paginate_trade_pairs(
-        trade_pair_rows, trade_page_param
+        trade_pair_rows, page
     )
-    positions_rows = _build_daily_positions(portfolio_id)
-    trade_table = _build_trade_pair_table(
+    return _build_trade_pair_table(
         portfolio_id,
         trade_pair_rows,
         trade_page,
@@ -98,12 +100,24 @@ def _trade_and_position_tables(
         sort=trade_sort,
         direction=trade_direction,
     )
+
+
+def _build_positions_table(portfolio_id: str, page: int) -> Any:
+    """Render one page of daily positions without splitting a trading day."""
+    pages, current, total_pages, total_days = paginate_position_days(
+        _build_daily_positions(portfolio_id), page
+    )
     position_trs = []
     last_date = None
-    for row in positions_rows:
+    for row in pages:
         dt = row.get("dt")
         if dt != last_date:
-            position_trs.append(Tr(Td(dt, colspan="6", cls="bg-gray-50 font-semibold")))
+            position_trs.append(
+                Tr(
+                    Td(dt, colspan="6", cls="bg-gray-50 font-semibold"),
+                    data_position_date=str(dt),
+                )
+            )
             last_date = dt
         position_trs.append(
             Tr(
@@ -115,12 +129,32 @@ def _trade_and_position_tables(
                 Td(f"{row.get('profit', 0):.2f}"),
             )
         )
-    positions_table = Table(
+    table = Table(
         Thead(Tr(Th("标的"), Th("持仓"), Th("可用"), Th("价格"), Th("市值"), Th("浮盈"))),
         Tbody(*position_trs, id="positions_body"),
         cls=TableT.striped + " text-xs",
     )
-    return trade_table, positions_table
+    pagination = PaginationBar(
+        page=current,
+        total_pages=total_pages,
+        summary=f"第 {current}/{total_pages} 页 · 共 {total_days} 个交易日",
+        url=lambda target: _position_page_url(portfolio_id, target),
+        jump_action=f"/strategy/backtest/{portfolio_id}",
+        hidden_fields=[("tab", "positions")],
+        aria_label="每日持仓分页",
+    )
+    return Div(table, pagination)
+
+
+def paginate_position_days(
+    rows: list[dict[str, Any]], page: int, page_size: int = POSITION_DAYS_PAGE_SIZE
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Paginate daily positions by trading day, keeping each day intact."""
+    return paginate_groups(rows, page, group_key="dt", page_size=page_size)
+
+
+def _position_page_url(portfolio_id: str, page: int) -> str:
+    return f"/strategy/backtest/{portfolio_id}?{urlencode({'tab': 'positions', 'page': page})}"
 
 
 def _report_overview_extras(portfolio_id: str) -> Any:
@@ -139,29 +173,24 @@ def _render_backtest_report(
     portfolio_id: str,
     active_tab: str,
     layout: MainLayout,
-    trade_page_param: int,
+    page: int,
 ) -> Any:
-    """Populate the selected report tab and its supporting data views."""
-    trade_sort = str(query_params.get("sort") or "").strip()
-    if trade_sort not in {TRADE_SORT_BUY_TIME, TRADE_SORT_RETURN}:
-        trade_sort = ""
-    trade_direction = str(query_params.get("dir") or "asc").strip()
-    if trade_direction not in TRADE_SORT_DIRECTIONS:
-        trade_direction = "asc"
+    """Build only the active tab, so paging one table never loads the others."""
     layout.sidebar_menu = _build_backtest_sidebar_menu(portfolio_id, active_tab)
 
     status, backtest_error = _resolve_backtest_status(portfolio_id)
-    trade_table, positions_table = _trade_and_position_tables(
-        portfolio_id, trade_sort, trade_direction, trade_page_param
-    )
-    active_panel = {
-        "overview": _report_overview(portfolio_id),
-        "trades": _report_data_panel("交易详情", "trades", trade_table),
-        "positions": _report_data_panel("每日持仓", "positions", positions_table),
-        "logs": _build_log_panel(
+    if active_tab == "trades":
+        table = _trade_table(portfolio_id, query_params, page)
+        active_panel = _report_data_panel("交易详情", active_tab, table)
+    elif active_tab == "positions":
+        table = _build_positions_table(portfolio_id, page)
+        active_panel = _report_data_panel("每日持仓", active_tab, table)
+    elif active_tab == "logs":
+        active_panel = _build_log_panel(
             portfolio_id=portfolio_id, status=status, rows=_build_log_rows(portfolio_id, limit=200)
-        ),
-    }[active_tab]
+        )
+    else:
+        active_panel = _report_overview(portfolio_id)
     extras = _report_overview_extras(portfolio_id) if active_tab == "overview" else None
     back_link = _report_back_link(portfolio_id)
     layout.set_main_block(
@@ -170,6 +199,7 @@ def _render_backtest_report(
             Div(
                 Div(
                     back_link,
+                    report_retest_notice(portfolio_id) if status == "finished" else None,
                     _report_error_panel(backtest_error),
                     _build_cheat_on_close_badge(portfolio_id),
                     _build_consistency_warning_badge(portfolio_id),
@@ -218,51 +248,27 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
         return None
     if job.status == "failed":
         return P(
-            f"重检状态：failed · {job.error or job.message}",
+            f"策略验证失败：{job.error or job.message}",
             id="strategy_gate_job_status",
             cls="text-xs text-red-600 mt-2",
         )
-    tone = "text-green-700" if job.status == "completed" else "text-blue-600"
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_wind_tunnel import badge_label
+
+    message = job.message
+    tone = "text-blue-600"
+    if job.status == "completed" and job.result_status:
+        result = Status(job.result_status)
+        tone = "text-green-700" if result is Status.PASS else "text-amber-700"
+        message = f"策略验证：{badge_label(result)}"
     return P(
-        f"重检状态：{job.status} · {job.message}",
+        message,
         id="strategy_gate_job_status",
         cls=f"text-xs {tone} mt-2",
     )
 
 
 _PENDING_BACKTEST_STATUSES = frozenset({"running", "pending", "stopping"})
-
-
-def _gate_action_control(portfolio_id: str, run_status: str, job: Any) -> Any:
-    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
-
-    active = job is not None and job.status in ACTIVE_JOB_STATUSES
-    if active:
-        label = "正在本地行情上重检…"
-        disabled = True
-    elif run_status in _PENDING_BACKTEST_STATUSES:
-        label = "回测完成后可重检"
-        disabled = True
-    elif run_status != "finished":
-        label = "回测未成功完成，不可重检"
-        disabled = True
-    else:
-        label = "在本地行情上重检"
-        disabled = False
-    return Form(
-        Button(
-            label,
-            type="submit",
-            disabled=disabled,
-            id="strategy_gate_check_btn",
-            cls="q-btn q-btn--sm mt-3",
-        ),
-        method="post",
-        action=f"/strategy/backtest/{portfolio_id}/gate/check",
-        hx_post=f"/strategy/backtest/{portfolio_id}/gate/check",
-        hx_target="#strategy_gate",
-        hx_swap="outerHTML",
-    )
 
 
 def _current_gate_job(portfolio_id: str) -> Any:
@@ -279,19 +285,19 @@ def _strategy_gate_verdict(portfolio_id: str) -> tuple[Any | None, Any, str]:
 
     from quantide.data.datasets.wind_tunnel import Status
     from quantide.service.factor_presets import resolve_strategy
-    from quantide.service.strategy_gate import backtest_gate_badge
+    from quantide.service.strategy_gate import deploy_gate_verdict
 
     run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
     if run is None:
         return None, Status.UNVERIFIED, "未找到回测记录"
     run_status = str(getattr(run, "status", "finished") or "finished")
     if run_status in _PENDING_BACKTEST_STATUSES:
-        return run, Status.UNVERIFIED, "回测运行中，完成后可核对风洞状态并发起本地重检。"
+        return run, Status.UNVERIFIED, "回测完成后再检查是否可以转入仿真。"
     if run_status != "finished":
         err = str(getattr(run, "error", "") or "").strip()
         detail = f"：{err}" if err else ""
-        return run, Status.UNVERIFIED, f"回测状态为 {run_status}{detail}，不可发起风洞重检。"
-    verdict = backtest_gate_badge(
+        return run, Status.UNVERIFIED, f"本次回测未完成{detail}。请重新运行回测。"
+    verdict = deploy_gate_verdict(
         resolve_strategy(run.strategy_name),
         config=run.config,
         preset_id=run.preset_id or None,
@@ -327,7 +333,7 @@ def _job_gate_state(portfolio_id: str, job: Any) -> tuple[Any | None, Any, str] 
     status = str(getattr(job, "status", "") or "")
     if status in ACTIVE_JOB_STATUSES:
         run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
-        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "风洞重检执行中")
+        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "策略验证进行中")
     if status == "completed":
         result = str(getattr(job, "result_status", "") or "")
         if result:
@@ -356,16 +362,37 @@ def _resolve_gate_display(
             return None
         return run, badge, reason
     except Exception as exc:
-        return None, Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
+        return None, Status.UNVERIFIED, f"无法核对策略验证结果：{type(exc).__name__}: {exc}"
+
+
+def _simulation_headline(status: str, cached: bool, polling: bool, passed: bool) -> str:
+    if status == "failed":
+        return "回测失败，暂不能转入仿真"
+    if status in _PENDING_BACKTEST_STATUSES:
+        return "回测进行中"
+    if cached:
+        return "正在进行策略验证" if polling else "请刷新报告查看仿真条件"
+    return "可以转入仿真" if passed else "暂不能转入仿真"
+
+
+def _simulation_badge(status: str, badge: Any, cached: bool, polling: bool) -> Any:
+    from quantide.data.datasets.wind_tunnel import Status
+
+    passed = badge is Status.PASS and status == "finished" and not polling
+    tone = "text-green-700" if passed and not cached else "text-amber-700"
+    return P(
+        _simulation_headline(status, cached, polling, passed),
+        id="strategy_gate_badge",
+        data_status=badge.value,
+        cls=f"text-base font-bold {tone} mb-1",
+    )
 
 
 def _report_strategy_gate(
     portfolio_id: str, *, error: str = "", use_job_cache: bool = False
 ) -> Any:
     """Strategy wind-tunnel gate state for this backtest; informational, never blocking."""
-    from quantide.data.datasets.wind_tunnel import Status
     from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
-    from quantide.service.strategy_wind_tunnel import badge_label
 
     job = _current_gate_job(portfolio_id)
     display = _resolve_gate_display(portfolio_id, job, use_job_cache=use_job_cache, error=error)
@@ -376,25 +403,52 @@ def _report_strategy_gate(
     polling = (job is not None and job.status in ACTIVE_JOB_STATUSES) or (
         run is not None and run_status in _PENDING_BACKTEST_STATUSES
     )
-    tone = "text-green-700" if badge is Status.PASS else "text-amber-700"
+    cached_job = job is not None and (use_job_cache or job.status in ACTIVE_JOB_STATUSES)
     items = [
-        H3("策略风洞（仿真门禁）", cls="text-sm font-semibold mb-2"),
-        P(
-            f"{badge.value} · {badge_label(badge)}",
-            id="strategy_gate_badge",
-            cls=f"text-base font-bold {tone} mb-1",
-        ),
-        P(
-            "这是策略本身的风洞判定，决定能否转入仿真；回测结果仍可查看。",
-            cls="text-xs text-gray-500 mb-1",
-        ),
-        P(reason, cls="text-xs text-gray-600"),
+        H3("策略验证与仿真", cls="text-sm font-semibold mb-2"),
+        _simulation_badge(run_status, badge, cached_job, polling),
+        P(reason, cls="text-xs text-gray-600") if reason and not cached_job else None,
+        _report_strategy_qualification(portfolio_id, run, polling),
         _gate_job_status_line(job, error),
-        _gate_action_control(portfolio_id, run_status, job) if run is not None else None,
     ]
     return Div(
         *[item for item in items if item is not None],
         **_gate_card_attrs(portfolio_id, polling),
+    )
+
+
+def _verification_link(run: Any, needed: bool, portfolio_id: str) -> Any:
+    name = run.strategy_name
+    query = "?" + urlencode({"verify": name, "verify_run": portfolio_id}) if needed else ""
+    return A(
+        "验证本次回测组合" if needed else "返回策略列表查看策略验证",
+        href=f"/strategy/{query}#qualification-{name}",
+        cls="inline-block mt-3 text-sm underline",
+    )
+
+
+def _report_strategy_qualification(portfolio_id: str, run: Any, polling: bool) -> Any:
+    """Show the implementation qualification next to (never instead of) the gate."""
+    from quantide.service.factor_presets import resolve_strategy
+    from quantide.service.strategy_qualification import qualification_for
+    from quantide.web.pages.qualification_ui import qualification_badge
+
+    if run is None:
+        return None
+    try:
+        strategy_class = resolve_strategy(run.strategy_name)
+        verdict = qualification_for(strategy_class, config=dict(run.config or {}))
+    except Exception as exc:
+        return P("无法读取策略验证结果。", title=str(exc), cls="text-sm text-amber-700")
+    return Div(
+        Span("策略代码：", cls="text-sm text-gray-600"),
+        qualification_badge(verdict, target_id=portfolio_id),
+        P("策略验证检查策略代码有没有错误，不保证盈利。", cls="text-xs text-gray-500 mt-1"),
+        _verification_link(run, verdict.actionable, portfolio_id)
+        if not polling and getattr(run, "status", "finished") == "finished"
+        else None,
+        id="strategy_qualification",
+        cls="mt-2",
     )
 
 
@@ -581,7 +635,7 @@ def _require_gate_operator(req: Request) -> JSONResponse | None:
         return JSONResponse({"error": "账户已停用"}, status_code=403)
     role = str(getattr(user, "role", "user") or "user")
     if role not in {"user", "manager", "admin"}:
-        return JSONResponse({"error": "无权执行策略风洞重检"}, status_code=403)
+        return JSONResponse({"error": "无权执行策略验证"}, status_code=403)
     return None
 
 
@@ -595,11 +649,14 @@ async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
     denied = _require_gate_operator(req)
     if denied is not None:
         return denied
+    in_list = req.query_params.get("view") == "list" and req.headers.get("HX-Request")
     try:
-        start_backtest_gate_check(portfolio_id)
+        job, _ = start_backtest_gate_check(portfolio_id)
     except TunnelToolError as exc:
         code = 404 if exc.code == "backtest_not_found" else 409
         message = str(exc)
+        if in_list:
+            return P(f"无法开始验证：{message}", role="alert", cls="text-sm text-red-700")
         if req.headers.get("HX-Request"):
             # R-18: signing the whole market is blocking work; keep it off the loop.
             rendered = await run_blocking(
@@ -607,6 +664,8 @@ async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
             )
             return HTMLResponse(to_xml(rendered), status_code=code)
         return JSONResponse({"error": str(exc), "code": exc.code}, status_code=code)
+    if in_list:
+        return await run_blocking(verification_progress, portfolio_id, job)
     if req.headers.get("HX-Request"):
         return await run_blocking(_report_strategy_gate, portfolio_id)
     return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
@@ -620,37 +679,42 @@ def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
     denied = _require_gate_operator(req)
     if denied is not None:
         return denied
+    if req.query_params.get("view") == "list":
+        return verification_progress(portfolio_id, get_backtest_gate_job(portfolio_id))
     if req.query_params.get("format") == "json":
-        job = get_backtest_gate_job(portfolio_id)
-        try:
-            cached = _job_gate_state(portfolio_id, job)
-            if cached is not None:
-                run, badge, reason = cached
-            else:
-                run, badge, reason = _strategy_gate_verdict(portfolio_id)
-        except Exception as exc:
-            return JSONResponse(
-                {
-                    "portfolio_id": portfolio_id,
-                    "job": job.as_dict() if job is not None else None,
-                    "badge": "UNVERIFIED",
-                    "paper_eligible": False,
-                    "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
-                }
-            )
-        if run is None:
-            return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+        return _gate_status_json(portfolio_id, get_backtest_gate_job(portfolio_id))
+    return _report_strategy_gate(portfolio_id, use_job_cache=True)
+
+
+def _gate_status_json(portfolio_id: str, job: Any) -> JSONResponse:
+    try:
+        cached = _job_gate_state(portfolio_id, job)
+        if cached is not None:
+            run, badge, reason = cached
+        else:
+            run, badge, reason = _strategy_gate_verdict(portfolio_id)
+    except Exception as exc:
         return JSONResponse(
             {
                 "portfolio_id": portfolio_id,
-                "backtest_status": str(getattr(run, "status", "finished") or "finished"),
                 "job": job.as_dict() if job is not None else None,
-                "badge": badge.value,
-                "paper_eligible": badge.value == "PASS",
-                "reason": reason,
+                "badge": "UNVERIFIED",
+                "paper_eligible": False,
+                "reason": f"无法核对策略验证结果：{type(exc).__name__}: {exc}",
             }
         )
-    return _report_strategy_gate(portfolio_id, use_job_cache=True)
+    if run is None:
+        return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+    return JSONResponse(
+        {
+            "portfolio_id": portfolio_id,
+            "backtest_status": str(getattr(run, "status", "finished") or "finished"),
+            "job": job.as_dict() if job is not None else None,
+            "badge": badge.value,
+            "paper_eligible": badge.value == "PASS",
+            "reason": reason,
+        }
+    )
 
 
 @rt("/backtest/{portfolio_id}/audit/run", methods=["post"])
@@ -734,13 +798,18 @@ def backtest_result(req: Request, session: SessionData, portfolio_id: str) -> An
     layout.header_active = "策略"
     query_params = getattr(req, "query_params", {}) or {}
     active_tab = _normalize_backtest_tab(query_params.get("tab"))
-    try:
-        trade_page_param = int(query_params.get("page") or 1)
-    except (TypeError, ValueError):
-        trade_page_param = 1
-    _render_backtest_report(query_params, portfolio_id, active_tab, layout, trade_page_param)
+    page_param = _page_param(query_params.get("page"))
+    _render_backtest_report(query_params, portfolio_id, active_tab, layout, page_param)
 
     return layout.render(req)
+
+
+def _page_param(value: object) -> int:
+    """Parse one page query value, falling back to the first page."""
+    try:
+        return int(str(value or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 REPORT_METRICS = [
@@ -787,13 +856,22 @@ def _report_metrics(metrics_payload: Mapping[str, Any]) -> Any:
     return metrics_text
 
 
+def _report_dates(portfolio_id: str, axis: list[str]) -> tuple[str, str]:
+    """Show the requested window before the first equity snapshot is written."""
+    from quantide.web.pages.data_market import _valid_iso_date
+
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    start = _valid_iso_date(getattr(run, "start_date", None))
+    end = _valid_iso_date(getattr(run, "end_date", None))
+    return start or (axis[0] if axis else ""), end or (axis[-1] if axis else "")
+
+
 def _report_overview(portfolio_id: str) -> Any:
     """Compose the metrics, date filters and equity chart for one report."""
     date_axis = _build_date_axis(portfolio_id)
     series_payload = _build_series_payload(portfolio_id, date_axis)
     metrics_text = _report_metrics(_build_metrics_payload(portfolio_id))
-    filter_start_value = date_axis[0] if date_axis else ""
-    filter_end_value = date_axis[-1] if date_axis else ""
+    filter_start_value, filter_end_value = _report_dates(portfolio_id, date_axis)
     chart_id = f"chart_{portfolio_id}"
     benchmark_code = str(series_payload.get("benchmark_code") or "")
     benchmark_label = str(series_payload.get("benchmark_label") or "")

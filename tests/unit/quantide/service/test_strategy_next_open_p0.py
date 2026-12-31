@@ -10,8 +10,8 @@ import pytest
 from quantide.core.enums import FrameType
 from quantide.core.ports.broker import ExecutionResult
 from quantide.core.strategy import RiskStrategy
-from quantide.service.data_readiness import DataReadinessMonitor
 from quantide.service.backtest_orders import BacktestOrders
+from quantide.service.data_readiness import DataReadinessMonitor
 from quantide.service.runner import BacktestRunner, _BacktestNextOpenBrokerProxy
 from quantide.service.strategy_runtime import (
     NextOpenBarBrokerProxy,
@@ -257,6 +257,58 @@ async def test_next_open_processor_drains_persisted_intent(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_daily_rebalance_after_upgrade_keeps_buys_ranked(monkeypatch, tmp_path):
+    from quantide.service import strategy_runtime, strategy_tasks
+    from quantide.service.paper_open import daily_execution_order
+
+    path = tmp_path / "rebalance.db"
+    store = TrackingStore(path)
+    stamp = datetime.datetime(2026, 12, 28, 9, 30)
+    sells = ["600001.SH", "000001.SZ"]
+    buys = ["600005.SH", "000002.SZ"]
+    rid = "paper:p1:s1"
+    for key, exits in [(rid, sells), (rid + ":shadow", sells[::-1])]:
+        for asset in exits + buys:
+            store.enqueue_next_open_intent(
+                runtime_id=key,
+                portfolio_id="p1",
+                strategy_id="s1",
+                signal_date=datetime.date(2026, 12, 25),
+                target_date=stamp.date(),
+                method="sell" if asset in exits else "buy_amount",
+                args=[asset, 100],
+                kwargs={},
+                intent_key=asset,
+            )
+    reopened = TrackingStore(path)
+    monkeypatch.setattr(strategy_runtime, "tracking_store", reopened)
+    monkeypatch.setattr(strategy_tasks, "tracking_store", reopened)
+    calls = []
+
+    async def submit(asset, *args, **kwargs):
+        calls.append(asset)
+        return ExecutionResult(qt_oid=asset)
+
+    runtime = SimpleNamespace(
+        runtime_id=rid,
+        strategy_name="LightGBM1DStrategy",
+        mode="paper",
+        status="running",
+        broker=SimpleNamespace(sell=submit, buy_amount=submit),
+    )
+    manager = StrategyRuntimeManager()
+    manager._strategy_runtimes[rid] = runtime
+    rows = reopened.list_next_open_intents(runtime_id=rid)
+    for mode, name in [("live", "LightGBM1DStrategy"), ("paper", "Custom")]:
+        other = SimpleNamespace(mode=mode, strategy_name=name)
+        assert daily_execution_order(other, rows) == rows
+    assert await manager.process_next_open_intents(rid, stamp) == 4
+    assert await manager.process_next_open_intents(rid, stamp) == 0
+    shadow = strategy_tasks._shadow_open_inputs(rid, runtime, stamp)
+    assert calls == [row["args"][0] for row in shadow] == sorted(sells) + buys
+
+
+@pytest.mark.asyncio
 async def test_next_open_proxy_is_async_and_returns_empty_execution_result(monkeypatch, tmp_path):
     import quantide.service.strategy_runtime as runtime_module
 
@@ -317,6 +369,26 @@ def test_next_open_intent_is_durable_and_idempotent(tmp_path):
     assert rows[0]["args"] == ["000001.SZ", 10000]
 
 
+def test_daily_backtest_plans_next_open_without_unlocking_current_session():
+    from quantide.data.models import Position
+
+    position = Position(
+        portfolio_id="p",
+        dt=datetime.date(2026, 12, 25),
+        asset="000001.SZ",
+        shares=100,
+        avail=0,
+        price=10,
+        profit=0,
+        mv=1000,
+    )
+    broker = SimpleNamespace(positions={position.asset: position})
+    daily = _BacktestNextOpenBrokerProxy(broker, fill_at_open=True)
+    intraday = _BacktestNextOpenBrokerProxy(broker, mark_next_open=True)
+    assert daily.positions[position.asset].avail == 100
+    assert intraday.positions[position.asset].avail == position.avail == 0
+
+
 @pytest.mark.asyncio
 async def test_backtest_next_open_proxy_flushes_at_following_open():
     calls = []
@@ -333,6 +405,9 @@ async def test_backtest_next_open_proxy_flushes_at_following_open():
     open_time = datetime.datetime(2026, 10, 28, 9, 30)
     await proxy.flush(open_time)
     assert calls == [(("000001.SZ", 10000), {"order_time": open_time})]
+    await proxy.buy_amount("000001.SZ", 10000, 0, "signal")
+    await proxy.flush(open_time)
+    assert calls[-1] == (("000001.SZ", 10000, 0, open_time), {})
 
 
 @pytest.mark.asyncio

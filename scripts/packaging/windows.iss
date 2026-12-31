@@ -40,9 +40,6 @@ Name: "{group}\Millionaire Controller"; Filename: "{app}\MillionaireTray.exe"; W
 Name: "{commondesktop}\Millionaire"; Filename: "{app}\MillionaireTray.exe"; WorkingDir: "{app}"
 Name: "{commonstartup}\Millionaire"; Filename: "{app}\MillionaireTray.exe"; WorkingDir: "{app}"
 
-[Run]
-Filename: "{app}\MillionaireTray.exe"; Flags: nowait runasoriginaluser; Check: ShouldLaunchTray
-
 [UninstallRun]
 Filename: "{app}\MillionaireTray.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitMillionaireTray"
 Filename: "{app}\runtime\python.exe"; Parameters: "-m quantide.cli service stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopMillionaireService"
@@ -55,11 +52,6 @@ var
 function GetCustomSetupExitCode(): Integer;
 begin
   if ServiceInstallFailed then Result := 10 else Result := 0;
-end;
-
-function ShouldLaunchTray(): Boolean;
-begin
-  Result := not ServiceInstallFailed;
 end;
 
 function RunCandidateHelper(Parameters: String): Integer;
@@ -168,6 +160,11 @@ begin
       GetWinswConfigPath() + '"');
     if HealthCode <> 0 then
       RaiseException('The installed service did not pass the strict health check.');
+    // Inno processes run entries before ssPostInstall. The tray reads the WinSW
+    // profile on startup, so launch it only after activation has succeeded.
+    if not ExecAsOriginalUser(ExpandConstant('{app}\MillionaireTray.exe'), '',
+      ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, HealthCode) then
+      RaiseException('Unable to start Millionaire Tray: ' + SysErrorMessage(HealthCode));
     ServiceInstallFailed := False;
   end;
 end;

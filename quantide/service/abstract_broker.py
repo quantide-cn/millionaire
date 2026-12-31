@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from quantide.core.enums import BrokerKind, OrderSide, OrderStatus
-from quantide.core.errors import InsufficientPosition, NonMultipleOfLotSize
+from quantide.core.errors import InsufficientAmount, InsufficientPosition, NonMultipleOfLotSize
 from quantide.core.order_values import coerce_order_side
 from quantide.core.ports.broker import (
     AssetView,
@@ -20,7 +20,7 @@ from quantide.core.ports.broker import (
     OrderView,
     PositionView,
 )
-from quantide.data.models import Position, StrategyLog, Trade
+from quantide.data.models import Asset, Position, StrategyLog, Trade
 from quantide.data.sqlite import db
 from quantide.service.backtest_logs import record_backtest_log
 
@@ -236,6 +236,11 @@ class AbstractBroker:
 
         整数倍为单位 (FR-150).
         """
+        # 0. 数量必须先为正：负数既不是清仓也不是零股，不能借道任何分支
+        #    反向加仓或绕过 T+1（BT5）。
+        if shares <= 0:
+            raise InsufficientPosition(pos.asset, shares)
+
         # 1. 基础检查：没有可用持仓
         if pos.avail == 0:
             raise InsufficientPosition(pos.asset, shares)
@@ -258,6 +263,17 @@ class AbstractBroker:
         # 5. 整手检查
         if shares % 100 != 0 or shares == 0:
             raise NonMultipleOfLotSize(pos.asset, shares)
+
+    def _validate_buy_shares(self, asset: str, shares: float) -> None:
+        """Reject a non-positive buy before it can move cash (BT4/BT5).
+
+        A negative quantity would otherwise be treated as a valid lot multiple
+        (``-100 % 100 == 0``) and turn a buy into an unintended cash or short
+        movement.  Both the backtest and paper paths call this shared check;
+        paper separately floors odd lots, so this only enforces positivity.
+        """
+        if shares <= 0:
+            raise InsufficientAmount(asset, shares)
 
     async def wait(self, event_id: Any, timeout: float) -> tuple[Any, float]:
         """事件等待机制
@@ -361,9 +377,12 @@ class AbstractBroker:
             )
         return result
 
+    def _asset_view_source(self) -> Asset | None:
+        return db.get_asset(portfolio_id=self.portfolio_id)
+
     def query_assets(self) -> AssetView | None:
         """查询资产 (BrokerPort Protocol)."""
-        asset = db.get_asset(portfolio_id=self.portfolio_id)
+        asset = self._asset_view_source()
         if asset is None:
             return None
         return AssetView(

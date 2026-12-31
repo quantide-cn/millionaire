@@ -112,7 +112,7 @@ class TrackingService:
         from quantide.service.factor_tracking_worker import ensure_worker
 
         ft.scheduler.add_job(
-            ft.trigger_refresh_all,
+            ft.scheduled_refresh,
             "cron",
             hour=18,
             minute=45,
@@ -122,7 +122,6 @@ class TrackingService:
             misfire_grace_time=None,
             name="factor_tracking.daily",
         )
-        ft._warm_summaries()
         ensure_worker()
         ensure_study_worker()
         if recover:

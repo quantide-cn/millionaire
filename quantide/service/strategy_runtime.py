@@ -59,6 +59,15 @@ if TYPE_CHECKING:
     from quantide.service.strategy_session import StrategySession
 
 
+def _runtime_can_start(runtime: StrategyRuntime, blocked_scope: str) -> bool:
+    """Whether the monitor's start button may retry this runtime."""
+    if not runtime.strategy_id:
+        return False
+    if blocked_scope == "gate" and runtime.status == "blocked":
+        return True
+    return runtime.status in {"stopped", "failed"} and not blocked_scope
+
+
 def _validate_runtime_start(
     self: "StrategyRuntimeManager",
     strategy_name: str,
@@ -214,10 +223,11 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             end_date=end_date,
             run_id=run.runtime_id,
         )
+        spec = build_backtest_spec(run, audit)
         with self._lock:
             self._backtest_runtimes[portfolio_id] = run
             self._backtest_history[portfolio_id] = run
-            self._runtime_specs[run.runtime_id] = build_backtest_spec(run, audit)
+            self._runtime_specs[run.runtime_id] = spec
             self._save_specs()
 
     @staticmethod
@@ -323,6 +333,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         existing = self.get_active_backtest_deployment(run.portfolio_id, "paper")
         if existing is not None:
             return existing
+        from quantide.service.preopen import require_source
+
+        require_source(market_data)
         effective_config = normalize_fee_keys(config if config is not None else run.config)
         self._validate_config_interval(effective_config, run.interval)
         verdict = self._require_simulation_gate(
@@ -431,7 +444,6 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             if spec is not None:
                 spec["status"] = "stopped"
                 self._save_specs()
-        self._data_missing_alarms.discard(f"strategy_data:{runtime_id}")
         try:
             from quantide.service.strategy_tasks import strategy_task_manager
 
@@ -502,15 +514,27 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
                 return runtime
         return None
 
-    def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]:
-        cash, mv, total, positions, orders = runtime_account_totals(runtime.portfolio_id, db)
+    def _runtime_block_state(self, runtime: StrategyRuntime) -> tuple[str, str, str]:
+        """Return (account_key, reason, scope) including persisted gate blocks."""
         account_key = self._account_key_for_runtime(runtime)
         account_block = self._blocked_accounts.get(account_key)
         strategy_block = (
             self._blocked_strategies.get(runtime.runtime_id) if runtime.strategy_id else None
         )
         block_reason, blocked_scope = _runtime_block_reason(account_block, "", "", strategy_block)
+        if blocked_scope or runtime.status != "blocked":
+            return account_key, block_reason, blocked_scope
+        spec = self._runtime_specs.get(runtime.runtime_id) or {}
+        spec_scope = str(spec.get("block_scope") or "")
+        if spec_scope:
+            return account_key, str(spec.get("block_reason") or runtime.error or ""), spec_scope
+        return account_key, block_reason, blocked_scope
+
+    def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]:
+        cash, mv, total, positions, orders = runtime_account_totals(runtime.portfolio_id, db)
+        account_key, block_reason, blocked_scope = self._runtime_block_state(runtime)
         status = "blocked" if blocked_scope else runtime.status
+        can_start = _runtime_can_start(runtime, blocked_scope)
         return {
             "runtime_id": runtime.runtime_id,
             "mode": runtime.mode,
@@ -533,9 +557,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             "can_stop": bool(runtime.strategy_id)
             and runtime.status in {"running", "stopping"}
             and not blocked_scope,
-            "can_start": bool(runtime.strategy_id)
-            and runtime.status in {"stopped", "failed"}
-            and not blocked_scope,
+            "can_start": can_start,
             "can_block_account": not runtime.strategy_id and not blocked_scope,
             "can_unblock_account": not runtime.strategy_id and blocked_scope == "account",
             "can_block_strategy": bool(runtime.strategy_id) and not blocked_scope,
@@ -670,7 +692,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         **params: Any,
     ) -> StrategyRuntime:
         from quantide.service.paper_admission import trusted_runtime_plan
+        from quantide.service.preopen import require_source
 
+        if params["mode"] == "paper":
+            require_source(params["market_data"])
         if not gate_meta.get("gate_verified"):
             self._require_restart_gate(
                 params["mode"],
@@ -953,9 +978,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         return build_live_risk_strategies(strategy_cls, broker, config, frame_type=frame_type)
 
     def _extract_symbols(self, config: dict[str, Any]) -> list[str]:
-        from quantide.service.shadow_support import config_symbols
+        from quantide.service.shadow_support import quote_symbols
 
-        return config_symbols(config)
+        return quote_symbols(config)
 
 
 strategy_runtime_manager = StrategyRuntimeManager()

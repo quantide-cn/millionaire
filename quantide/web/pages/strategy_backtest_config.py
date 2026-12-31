@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Any, cast
+from urllib.parse import urlencode
 
 import arrow
 from fasthtml.common import *
@@ -336,3 +337,315 @@ def _deployment_risk_config(
                 frame_type=interval,
             )
     return config, ""
+
+
+def backtest_date_defaults_and_hint(interval: str) -> tuple[str, str, Any | None]:
+    """Return ``(default_start, default_end, hint_node)`` aligned to local bars."""
+    import fasthtml.common as fh
+
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    default_start, default_end, local_range = default_backtest_date_window(interval)
+    if local_range is None:
+        return default_start, default_end, None
+    minute = interval.lower() == "30m"
+    hint = fh.P(
+        f"本地已有数据：{local_range[0]} ～ {local_range[1]}（同步入口：",
+        fh.A(
+            "数据同步 → 沪深 30 分钟线" if minute else "日线完整性 → 手动补全",
+            href=_MINUTE_SYNC_URL if minute else "/data/market/?tab=update",
+            cls="text-blue-600 underline hover:text-blue-700",
+        ),
+        "）。",
+        cls="text-xs text-gray-500 mb-2 pl-26",
+    )
+    return default_start, default_end, hint
+
+
+_BACKTEST_MODAL_CLOSE_CLS = "q-btn q-btn--ghost text-sm"
+
+
+_MINUTE_SYNC_URL = "/system/jobs/#minute30-sync"
+
+
+def _technical_details(error: Exception, note: str) -> Any:
+    import fasthtml.common as fh
+
+    return fh.Details(
+        fh.Summary("查看技术详情", cls="cursor-pointer text-xs text-gray-500 select-none"),
+        fh.P(note, cls="mt-2 text-xs text-gray-600"),
+        fh.P(str(error), cls="mt-2 text-xs text-gray-500 whitespace-pre-wrap break-all"),
+        cls="mt-3 rounded border border-gray-200 bg-gray-50 px-3 py-2",
+    )
+
+
+def _gap_datasets(error: Exception) -> tuple[str, ...]:
+    """Return the dataset names named by a coverage/readiness error, if any."""
+    return tuple(
+        dict.fromkeys(
+            str(gap.dataset) for gap in _error_gaps(error) if getattr(gap, "dataset", None)
+        )
+    )
+
+
+def _error_gaps(error: Exception) -> tuple[Any, ...]:
+    report = getattr(error, "report", None)
+    return tuple(getattr(report, "gaps", None) or ())
+
+
+def _gap_assets(error: Exception) -> tuple[str, ...]:
+    """Symbols a daily/readiness report says are missing in the window."""
+    return tuple(
+        dict.fromkeys(str(gap.asset) for gap in _error_gaps(error) if getattr(gap, "asset", None))
+    )
+
+
+def minute_gap_symbols(error: Exception) -> tuple[str, ...]:
+    """Symbols whose requested 30-minute window has no closed bar."""
+    report = getattr(error, "report", None)
+    return tuple(str(symbol) for symbol in (getattr(report, "missing", None) or _gap_assets(error)))
+
+
+def _is_minute_data_gap(error: Exception) -> bool:
+    """Whether the failure is about minute bars, not the daily/date window.
+
+    A 30m run can fail its daily coverage first; that remedy really is the
+    daily-data entry, so daily gaps take precedence whenever they are reported.
+    """
+    from quantide.service.data_coverage import DataCoverageError, MinuteCoverageReport
+
+    datasets = set(_gap_datasets(error))
+    if "bars:1d" in datasets:
+        return False
+    if "bars:30m" in datasets or isinstance(getattr(error, "report", None), MinuteCoverageReport):
+        return True
+    if "bars:30m" in str(error) and "bars:1d" not in str(error):
+        return True
+    return isinstance(error, DataCoverageError) and "30 分钟" in str(error)
+
+
+def market_update_href(start: str | None, end: str | None) -> str:
+    """Daily-data repair entry; only the date range is supported there."""
+    params = ["tab=update"]
+    if start:
+        params.append(f"start_date={start}")
+    if end:
+        params.append(f"end_date={end}")
+    return f"/data/market/?{'&'.join(params)}"
+
+
+def _requested_window(form: Mapping[str, object]) -> tuple[str, str, str]:
+    req_start = str(form.get("start_date") or "").strip()
+    req_end = str(form.get("end_date") or "").strip()
+    interval = str(form.get("interval") or "1d").strip() or "1d"
+    return req_start, req_end, interval
+
+
+def _minute_gap_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any, str]:
+    """Explain per-symbol/30m-slot gaps without blaming the chosen dates."""
+    import fasthtml.common as fh
+
+    req_start, req_end, _ = _requested_window(form)
+    span = f"{req_start or '?'} ～ {req_end or '?'}"
+    symbols = minute_gap_symbols(error)
+    target = "、".join(symbols[:5])
+    if len(symbols) > 5:
+        target += f"等 {len(symbols)} 只股票"
+    summary = f"{span}，{target}缺少回测所需的 30 分钟行情。"
+    check = urlencode(dict(start_date=req_start, end_date=req_end, assets=",".join(symbols)))
+    body = fh.Div(
+        fh.P(summary, cls="text-sm text-red-700 font-medium mb-2 break-words"),
+        fh.P(
+            "不一定是回测日期选错。请在「数据同步」里找到「沪深 30 分钟线」，点击「立即同步」，"
+            "下载完成后再运行回测。",
+            cls="text-sm text-gray-700 mb-2",
+        ),
+        fh.P(
+            "本次会下载全部沪深股票最近一年的可用分钟线，不改变自动同步范围。",
+            cls="text-xs text-gray-500",
+        ),
+        fh.A("检查 30 分钟线完整性", href=f"/data/market/minute30?{check}", cls="q-btn q-btn--sm"),
+        _technical_details(
+            error,
+            "日线手动补全不能补 30 分钟线。暂不支持指定任意区间或只补单个标的。"
+            "北交所分钟线不在 BaoStock 覆盖内。缺失的时段（10:00 至 15:00 的闭合时段）"
+            "不会用日线或未闭合 K 线代替。",
+        ),
+    )
+    return body, _MINUTE_SYNC_URL
+
+
+def _daily_gap_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any, str]:
+    """Explain daily-data gaps; dates may or may not need to change."""
+    import fasthtml.common as fh
+
+    from quantide.service.data_coverage import default_backtest_date_window
+    from quantide.web.pages.data_market import _valid_iso_date
+
+    req_start, req_end, _ = _requested_window(form)
+    _, _, local_range = default_backtest_date_window("1d")
+    assets = _gap_assets(error)
+    start, end = _valid_iso_date(req_start), _valid_iso_date(req_end)
+    if assets:
+        target = "、".join(assets[:5])
+        summary = f"所选区间缺少 {target} 的本地日线数据。"
+    elif local_range and start and end and (start < local_range[0] or end > local_range[1]):
+        summary = (
+            f"所选回测区间（{start} ～ {end}）超出本地已有数据范围"
+            f"（{local_range[0]} ～ {local_range[1]}）。"
+        )
+    else:
+        summary = "所选区间缺少回测所需的历史数据。"
+    body = fh.Div(
+        fh.P(summary, cls="text-sm text-red-700 font-medium mb-2"),
+        fh.P(
+            "日期可以不变。请前往「日线完整性 → 手动补全」，确认日期并同步，完成后重试回测。",
+            cls="text-sm text-gray-600 mb-2",
+        ),
+        _technical_details(
+            error,
+            "手动补全按日期范围同步，不支持按单个标的或回测周期筛选。停牌期间可能没有行情。",
+        ),
+    )
+    href = market_update_href(start, end)
+    return body, href
+
+
+def _missing_data_modal_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any, str]:
+    """Return the body and the primary repair link for a data-gap error."""
+    if _is_minute_data_gap(error):
+        return _minute_gap_parts(error, form)
+    return _daily_gap_parts(error, form)
+
+
+def build_backtest_error_modal(
+    error: Exception,
+    form: Mapping[str, object],
+    *,
+    dialog_modal: Any,
+    close_button: Any,
+) -> Any:
+    """Build the backtest failure modal with actionable guidance for missing local history."""
+    import fasthtml.common as fh
+
+    from quantide.data.datasets.readiness import DatasetNotReady
+    from quantide.service.data_coverage import DataCoverageError
+
+    if isinstance(error, (DatasetNotReady, DataCoverageError)):
+        body, repair_href = _missing_data_modal_parts(error, form)
+        minute_gap = repair_href == _MINUTE_SYNC_URL
+        repair_label = "前往数据同步" if minute_gap else "前往行情数据补全"
+        actions = fh.Div(
+            fh.A(repair_label, href=repair_href, cls="q-btn q-btn--primary text-sm"),
+            close_button("返回修改回测设置", cls=_BACKTEST_MODAL_CLOSE_CLS),
+            cls="flex flex-wrap items-center justify-end gap-2",
+        )
+        return dialog_modal(
+            "回测启动失败", body, actions, modal_id="backtest-error-modal", width_cls="max-w-lg"
+        )
+    return dialog_modal(
+        "回测启动失败",
+        fh.P(f"回测失败: {error}", cls="text-sm text-red-600 whitespace-pre-wrap"),
+        close_button("关闭", cls=_BACKTEST_MODAL_CLOSE_CLS),
+        modal_id="backtest-error-modal",
+        width_cls="max-w-lg",
+    )
+
+
+def _adjusted_hidden_inputs(form: Mapping[str, object], adj_start: str, adj_end: str) -> list[Any]:
+    import fasthtml.common as fh
+
+    pairs = list(form.multi_items()) if hasattr(form, "multi_items") else list(form.items())
+    nodes = [
+        fh.Input(type="hidden", name=str(key), value=str(val))
+        for key, val in pairs
+        if str(key) not in {"start_date", "end_date"} and isinstance(val, str)
+    ]
+    nodes.append(fh.Input(type="hidden", name="start_date", value=adj_start))
+    nodes.append(fh.Input(type="hidden", name="end_date", value=adj_end))
+    return nodes
+
+
+def _parse_range_mismatch(
+    form: Mapping[str, object],
+) -> tuple[tuple[str, str], tuple[str, str], tuple[str, str]] | None:
+    from quantide.service.data_coverage import check_local_backtest_range
+
+    raw_start = str(form.get("start_date") or "").strip()
+    raw_end = str(form.get("end_date") or "").strip()
+    try:
+        req_start = datetime.date.fromisoformat(raw_start)
+        req_end = datetime.date.fromisoformat(raw_end)
+    except ValueError:
+        return None
+    if req_start > req_end:
+        return None
+    interval = str(form.get("interval") or "1d").strip() or "1d"
+    mismatch = check_local_backtest_range(req_start, req_end, interval)
+    if mismatch is None:
+        return None
+    return (raw_start, raw_end), mismatch[0], mismatch[1]
+
+
+def maybe_backtest_range_confirm_modal(
+    name: str,
+    form: Mapping[str, object],
+    *,
+    dialog_modal: Any,
+    close_button: Any,
+) -> Any | None:
+    """Prompt user to adjust dates to local coverage when requested range exceeds local bars."""
+    import fasthtml.common as fh
+
+    parsed = _parse_range_mismatch(form)
+    if parsed is None:
+        return None
+    raw_range, local_range, adjusted = parsed
+    minute = str(form.get("interval") or "").lower() == "30m"
+    body = fh.Div(
+        fh.P(
+            f"所选回测区间（{raw_range[0]} ～ {raw_range[1]}）超出本地已有数据范围"
+            f"（{local_range[0]} ～ {local_range[1]}）。",
+            cls="text-sm text-amber-800 font-medium mb-2",
+        ),
+        fh.P(
+            f"是否自动调整为本地可用范围（{adjusted[0]} ～ {adjusted[1]}）并立即开始回测？",
+            cls="text-sm text-gray-700 mb-2",
+        ),
+        fh.P(
+            "也可以前往「数据同步」补齐沪深 30 分钟线，最多补齐最近一年。"
+            if minute
+            else "也可以保持日期不变，先去「日线完整性 → 手动补全」同步这段历史日线后再运行；"
+            "若缺口属于不可补全（停牌或数据源未提供），系统会保持缺失而不会补造数据。",
+            cls="text-sm text-gray-500",
+        ),
+    )
+    confirm_form = fh.Form(
+        *_adjusted_hidden_inputs(form, adjusted[0], adjusted[1]),
+        fh.Button(
+            f"按本地范围回测（{adjusted[0]} ～ {adjusted[1]}）",
+            type="submit",
+            cls="q-btn q-btn--primary text-sm",
+        ),
+        hx_post=f"/strategy/{name}/backtest/run",
+        hx_target="#modal-container",
+        hx_swap="innerHTML",
+        cls="inline-flex",
+    )
+    actions = fh.Div(
+        confirm_form,
+        fh.A(
+            "前往数据同步" if minute else "去行情数据补全日线",
+            href=_MINUTE_SYNC_URL if minute else market_update_href(*raw_range),
+            cls="q-btn q-btn--ghost text-sm",
+        ),
+        close_button("取消", cls=_BACKTEST_MODAL_CLOSE_CLS),
+        cls="flex flex-wrap items-center justify-end gap-2",
+    )
+    return dialog_modal(
+        "回测日期超出本地数据范围",
+        body,
+        actions,
+        modal_id="backtest-range-confirm-modal",
+        width_cls="max-w-lg",
+    )

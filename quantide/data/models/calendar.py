@@ -25,7 +25,14 @@ from quantide.core.atomic_files import atomic_path
 from quantide.core.enums import FrameType
 from quantide.core.singleton import singleton
 from quantide.data.fetchers.registry import get_data_fetcher
-from quantide.data.models.calendar_frames import CalendarFrameOperations
+from quantide.data.models.calendar_frames import (
+    CalendarFrameOperations,
+    _as_exchange_date,
+    _market_wall_and_tz,
+    assert_calendar_history_preserved,
+    calendar_earliest_date,
+    merge_preserved_calendar_prefix,
+)
 
 #: 日历至少从该日期开始拉取，保证 ``day_shift`` 在配置 epoch 附近可用。
 _CALENDAR_FETCH_START = datetime.date(2005, 1, 1)
@@ -40,26 +47,6 @@ def _calendar_fetch_start() -> datetime.date:
 Frame = datetime.datetime | datetime.date
 
 
-def _market_wall_and_tz(
-    moment: datetime.datetime | Arrow,
-) -> tuple[datetime.datetime, datetime.tzinfo | None]:
-    """Return market wall-clock fields and the timezone to attach to results.
-
-    ``Arrow`` values are interpreted by their wall-clock fields: the project
-    treats a calendar timestamp such as ``arrow.get("2020-03-26 09:45")`` as a
-    market wall time, even though Arrow defaults its tzinfo to UTC.  A Python
-    aware ``datetime`` is a true instant, so it is converted to the market
-    timezone first.
-    """
-    if isinstance(moment, Arrow):
-        value = moment.datetime
-        return value.replace(tzinfo=None), value.tzinfo
-    if moment.utcoffset() is not None:
-        value = moment.astimezone(get_timezone())
-        return value.replace(tzinfo=None), value.tzinfo
-    return moment, None
-
-
 def _market_datetime(moment: datetime.datetime | Arrow) -> datetime.datetime:
     """Return market wall time (naive) for calendar frame arithmetic."""
     return _market_wall_and_tz(moment)[0]
@@ -69,7 +56,7 @@ def _calendar_frames_by_count(
     self: Calendar, end: Frame, n: int, frame_type: FrameType
 ) -> list[Frame]:
     """Slice completed daily, weekly or monthly frames."""
-    end_date = end.date() if isinstance(end, datetime.datetime) else end
+    end_date = _as_exchange_date(end)
     if frame_type == FrameType.DAY:
         arr = self.day_frames
     elif frame_type == FrameType.WEEK:
@@ -229,8 +216,11 @@ class Calendar(CalendarFrameOperations):
                 logger.warning("Calendar 读取日历数据失败，重新从服务器获取")
                 logger.exception(e)
                 df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
-                self._data = pa.Table.from_pandas(df)
+                table, frames = self._validate_calendar_frame(df)
                 self.save(df)
+                self._data = table
+                self.day_frames, self.week_frames, self.month_frames = frames
+                return self
 
         # 中文：基于 is_open==1 构建交易日、周、月帧（整数 YYYYMMDD）
         if self._data.num_rows:
@@ -242,16 +232,46 @@ class Calendar(CalendarFrameOperations):
             self.day_frames = self.week_frames = self.month_frames = empty
         return self
 
-    def update(self) -> None:
-        """更新日历数据并重建帧。
+    def _validate_calendar_frame(
+        self,
+        df: pd.DataFrame | None,
+        *,
+        existing_days: pa.Array[Any] | None = None,
+        today: datetime.date | None = None,
+    ) -> tuple[pa.Table, tuple[pa.Array[Any], pa.Array[Any], pa.Array[Any]]]:
+        if df is None or df.empty:
+            raise RuntimeError("交易日历返回空数据，已保留原日历")
+        table = pa.Table.from_pandas(df)
+        if not {"date", "is_open"}.issubset(table.column_names):
+            raise RuntimeError("交易日历缺少必需字段，已保留原日历")
+        frames = self._build_frames_arrow(table)
+        day_frames = frames[0]
+        if len(day_frames) == 0:
+            raise RuntimeError("交易日历未包含有效交易日，已保留原日历")
+        assert_calendar_history_preserved(existing_days, day_frames, today=today)
+        return table, frames
 
-        从固定/配置 epoch 的较早者拉取完整日历，不能从当前数据的第一天开始：
-        否则一次局部同步会把历史日历截断，回测起始日的前一交易日将不存在。
-        """
-        df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
-        self._data = pa.Table.from_pandas(df)
-        self.save(df)
-        self.day_frames, self.week_frames, self.month_frames = self._build_frames_arrow(self._data)
+    def update(self) -> None:
+        """更新日历数据并重建帧。"""
+        from quantide.data.datasets.ownership import dataset_has_provider_owner
+
+        if dataset_has_provider_owner("calendar"):
+            logger.info("交易日历由已启用的自定义数据源提供，内置日历同步跳过写入")
+            return
+        configured_start = _calendar_fetch_start()
+        earliest = calendar_earliest_date(self._data, self.day_frames)
+        fetch_start = min(configured_start, earliest) if earliest is not None else configured_start
+        df = get_data_fetcher().fetch_calendar(fetch_start)
+        merged = merge_preserved_calendar_prefix(self._data, df, configured_start)
+        existing = self.day_frames if self.day_frames is not None and len(self.day_frames) else None
+        table, frames = self._validate_calendar_frame(merged, existing_days=existing)
+        assert merged is not None
+        # Keep the established on-disk layout (``date`` as the index) instead of
+        # persisting the merge's synthetic integer index as a data column.
+        to_save = merged.set_index("date") if "date" in merged.columns else merged
+        self.save(to_save)
+        self._data = table
+        self.day_frames, self.week_frames, self.month_frames = frames
 
     def _build_frames_arrow(
         self, table: pa.Table
@@ -391,16 +411,16 @@ class Calendar(CalendarFrameOperations):
         Args:
             start: the origin day
             offset: days to shift, can be negative
-
-        Returns:
-
         """
         # 中文：使用预先构建的 day_frames（Arrow date32 列）进行 floor + 移位
         arr = self.day_frames
         if arr is None:
             raise ValueError("day_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        # Compare exchange dates. Arrow converts an aware timestamp to UTC,
+        # which would shift a Shanghai pre-08:00 lookup back one extra session.
+        day = _as_exchange_date(start)
+        le = pc.less_equal(arr, pa.scalar(day))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -419,7 +439,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("week_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(start)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -438,7 +458,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("month_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(start)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -554,7 +574,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("交易日历未初始化，请先调用 load()")
         arr = arr.combine_chunks() if hasattr(arr, "combine_chunks") else arr
-        le = pc.less_equal(arr, pa.scalar(x))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(x)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         return max(0, min(len(arr) - 1, cnt - 1))
 
@@ -581,19 +601,8 @@ class Calendar(CalendarFrameOperations):
             end:
         """
         # 使用 Arrow 帧进行 floor + 计数（含起止对齐到最近交易日）
-        s = start
-        e = end
-        if isinstance(s, Arrow):
-            s = s.date()
-        elif isinstance(s, datetime.datetime):
-            s = s.date()
-        if isinstance(e, Arrow):
-            e = e.date()
-        elif isinstance(e, datetime.datetime):
-            e = e.date()
-
-        i = self._floor_idx(self.day_frames, s)
-        j = self._floor_idx(self.day_frames, e)
+        i = self._floor_idx(self.day_frames, _as_exchange_date(start))
+        j = self._floor_idx(self.day_frames, _as_exchange_date(end))
         return max(0, j - i + 1)
 
     def count_week_frames(self, start: datetime.date, end: datetime.date) -> int:
@@ -657,13 +666,13 @@ class Calendar(CalendarFrameOperations):
             return self.count_day_frames(start, end)
         elif frame_type == FrameType.WEEK:
             return self.count_week_frames(
-                start.date() if isinstance(start, (Arrow, datetime.datetime)) else start,
-                end.date() if isinstance(end, (Arrow, datetime.datetime)) else end,
+                _as_exchange_date(start),
+                _as_exchange_date(end),
             )
         elif frame_type == FrameType.MONTH:
             return self.count_month_frames(
-                start.date() if isinstance(start, (Arrow, datetime.datetime)) else start,
-                end.date() if isinstance(end, (Arrow, datetime.datetime)) else end,
+                _as_exchange_date(start),
+                _as_exchange_date(end),
             )
         elif frame_type in [
             FrameType.MIN1,
@@ -703,7 +712,7 @@ class Calendar(CalendarFrameOperations):
         Returns:
             [description]
         """
-        moment = dt.date() if isinstance(dt, (Arrow, datetime.datetime)) else dt
+        moment = _as_exchange_date(dt)
         if self.day_frames is None:
             raise ValueError("交易日历未初始化，请先调用 load()")
         return self.day_frames.index(moment).as_py() >= 0
@@ -924,6 +933,7 @@ class Calendar(CalendarFrameOperations):
         Raises:
             ValueError: 如果start > end则抛出异常
         """
+        start, end = _as_exchange_date(start), _as_exchange_date(end)
         if start > end:
             raise ValueError(f"开始日期 {start} 不能大于结束日期 {end}")
 
@@ -949,6 +959,7 @@ class Calendar(CalendarFrameOperations):
         spec FR-014 命名;等价于 count_day_frames。
         spec AC-014-03-03: start == end 且非交易日 → 0
         """
+        start, end = _as_exchange_date(start), _as_exchange_date(end)
         if start > end:
             raise ValueError(f"开始日期 {start} 不能大于结束日期 {end}")
         # spec AC-014-03-03: start == end 且非交易日 → 0

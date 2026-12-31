@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +36,7 @@ def _runtime_connection_fields(
     return gateway_scheme, gateway_port, runtime_mode
 
 
+DEFAULT_EPOCH = datetime.date(2015, 1, 1)
 DEFAULT_TIMEZONE = ZoneInfo("Asia/Shanghai")
 _LAST_APP_STATE_LOAD_ERROR: tuple[type[BaseException], str] | None = None
 
@@ -240,7 +242,7 @@ class Settings:
             livequote_mode=str(getattr(state, "livequote_mode", "") or "none").strip().lower(),
             data_source=str(getattr(state, "data_source", "") or "tushare").strip().lower()
             or "tushare",
-            epoch=_as_date(getattr(state, "epoch", None), datetime.date(2005, 1, 1)),
+            epoch=_as_date(getattr(state, "epoch", None), DEFAULT_EPOCH),
             timezone=timezone,
             cheat_on_close_lead_minutes=_normalize_cheat_on_close_lead_minutes(
                 getattr(state, "cheat_on_close_lead_minutes", None)
@@ -306,6 +308,31 @@ def get_tushare_token() -> str:
     return str(getattr(state, "tushare_token", "") or "")
 
 
+def provider_environment(required: Iterable[str] | None = None) -> dict[str, str]:
+    """Credentials a provider child may read, passed by value only.
+
+    Providers declare the variable *names* they need in
+    ``ProviderPlugin.env_requirements``.  Values come from the legacy
+    ``TUSHARE_TOKEN`` setting and the generic saved
+    ``provider_secrets.json`` (the latter wins on a name collision).  When
+    ``required`` is given, only those declared names are returned so a child
+    receives the minimum set of credentials it asked for.  The mapping is
+    never logged or persisted, and a missing value stays absent so the wind
+    tunnel can report a configuration blocker before calling the upstream API.
+    """
+    from quantide.data.datasets.provider_secrets import load_secrets
+
+    values: dict[str, str] = {}
+    token = get_tushare_token().strip()
+    if token:
+        values["TUSHARE_TOKEN"] = token
+    values.update(load_secrets())
+    if required is None:
+        return values
+    wanted = {str(name) for name in required}
+    return {name: value for name, value in values.items() if name in wanted}
+
+
 def get_dingtalk_access_token() -> str:
     """Return the configured Dingtalk access token."""
     state = _state_or_default()
@@ -365,6 +392,7 @@ __all__ = [
     "get_epoch",
     "get_data_source",
     "get_tushare_token",
+    "provider_environment",
     "get_dingtalk_access_token",
     "get_dingtalk_secret",
     "get_dingtalk_keyword",

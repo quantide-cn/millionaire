@@ -12,7 +12,9 @@ Design points that come straight from the v0.5-003 contract:
   :mod:`quantide.strategies.example._ml_intraday_labels`, never a same-day
   round trip.
 * **Purged training** (FR-5307): only labels whose exit bar already closed at
-  the decision instant enter the model.
+  the decision instant enter the model, and ``embargo_bars`` additionally
+  excludes the newest closed decision slots (default 1) so a label cannot share
+  the boundary bar with the decision it trains for.
 * **Deterministic** (D-22): single-threaded LightGBM, fixed seed.
 * **No silent degradation** (FR-5303): a missing pool bar or a missing model
   skips the slot and records why; the strategy never invents data.
@@ -59,9 +61,6 @@ REQUIRED_DATASETS_30M: tuple[DatasetId, ...] = (
     "bars:1d",
     "bars:30m",
     "security_list",
-    "st_status",
-    "limit_price",
-    "adj_factor",
 )
 #: Pool-size bounds from FR-5302.2; out-of-range is rejected, never truncated.
 POOL_MIN = 20
@@ -69,6 +68,11 @@ POOL_MAX = 50
 #: Sessions of history the replay must sign before the window (R-09): the 480-bar
 #: training window is ~60 sessions, plus a factor warm-up, plus margin.
 WARMUP_SESSIONS = 80
+#: 30m decision slots per trading session (10:00 … 15:00, lunch excluded).
+SLOTS_PER_SESSION = 8
+#: Daily-factor warm-up.  ``ma20_slope`` (20-session mean shifted 5 sessions)
+#: and ``vol_ratio_5_20`` fix a floor of ~25 sessions before the first window bar.
+DAILY_WARMUP_SESSIONS = 25
 
 
 class LightGBM30mStrategy(BaseStrategy):
@@ -143,6 +147,9 @@ class LightGBM30mStrategy(BaseStrategy):
         self.invest_amount = float(merged["invest_amount"])
         self.train_window_bars = max(1, int(merged["train_window_bars"]))
         self.retrain_bars = max(1, int(merged["retrain_bars"]))
+        #: Decision slots reserved between the newest training exit and the
+        #: decision instant (interfaces §9, default 1).  See ``training_rows``.
+        self.embargo_bars = max(0, int(merged.get("embargo_bars", 0)))
         self.min_history_bars = max(2, int(merged["min_history_bars"]))
         self._minute_features, self._daily_features = self._split_feature_ids(merged)
         self._bindings = bind_feature_columns(self._minute_features, self._daily_features)
@@ -152,6 +159,7 @@ class LightGBM30mStrategy(BaseStrategy):
         )
         self._model = model
         self._panel: pl.DataFrame | None = None
+        self._earliest_bar: datetime.datetime | None = None
         self._last_retrain_slot: datetime.datetime | None = None
         self._retrain_reason = ""
         self._decision: dict[str, Any] | None = None
@@ -206,6 +214,23 @@ class LightGBM30mStrategy(BaseStrategy):
         days = max(2, self.train_window_bars // 8 + self.min_history_bars // 8 + 2)
         return tm - datetime.timedelta(days=days)
 
+    def _history_bars(self) -> int:
+        """Bars per asset to fetch so the matured window can be filled.
+
+        The window is counted in distinct decision timestamps across the whole
+        pool, and its most recent labels mature only after the next session's
+        first bar.  Fetching exactly ``train_window_bars`` bars per asset would
+        leave the purge short of that count, so add the label-maturity lag plus
+        the factor warm-up; the per-timestamp window then trims any surplus.
+        An ``embargo_bars > 0`` gap additionally drops the newest closed slots
+        (a retrain at 10:00 excludes the whole ~8-bar batch exiting there), so
+        fetch that many extra bars plus one session of margin.
+        """
+        headroom = self.train_window_bars + self.min_history_bars + SLOTS_PER_SESSION
+        if self.embargo_bars > 0:
+            headroom += SLOTS_PER_SESSION + self.embargo_bars
+        return headroom
+
     def load_pool_bars(
         self,
         tm: datetime.datetime,
@@ -223,10 +248,11 @@ class LightGBM30mStrategy(BaseStrategy):
         returned as a substitute for either.
         """
         frames = []
+        count = self._history_bars()
         for asset in self.pool:
             history = self.get_bars(
                 asset,
-                count=self.train_window_bars,
+                count=count,
                 end_dt=tm,
                 frame_type=FrameType.MIN30,
                 include_forming_bar=include_forming_bar,
@@ -234,6 +260,7 @@ class LightGBM30mStrategy(BaseStrategy):
             if history is not None and not history.is_empty():
                 frames.append(history.with_columns(pl.lit(asset).alias("asset")))
         if not frames:
+            self._earliest_bar = None
             return pl.DataFrame()
         frame = pl.concat(frames)
         # The minute view may hand back the bar close time; keep it a timestamp
@@ -241,14 +268,29 @@ class LightGBM30mStrategy(BaseStrategy):
         if frame.schema["date"] == pl.Date:
             frame = frame.with_columns(pl.col("date").cast(pl.Datetime("ms")))
         cutoff = _naive(data_bar) if data_bar is not None else _naive(tm)
-        return frame.filter(pl.col("date") <= cutoff).sort(["date", "asset"])
+        frame = frame.filter(pl.col("date") <= cutoff)
+        earliest = frame["date"].min()
+        # Anchor the daily-factor warm-up on the bar-count fetch's real span.
+        self._earliest_bar = earliest if isinstance(earliest, datetime.datetime) else None
+        return frame.sort(["date", "asset"])
 
     def load_daily_bars(
         self, tm: datetime.datetime, *, include_forming_bar: bool = False
     ) -> pl.DataFrame:
-        """Read the daily factors' source bars (closed ``d-1`` bars only)."""
+        """Read the daily factors' source bars (closed ``d-1`` bars only).
+
+        The fetch must reach back far enough that the *oldest* minute bar in the
+        training window still sees warm daily factors: several defaults
+        (``ma20_slope`` = 20-session mean shifted 5 days, ``vol_ratio_5_20`` =
+        20-session mean) need ~25 sessions before they are defined.  The minute
+        window is fetched by *bar count*, which can reach further back than a
+        calendar-day estimate, so the daily start is anchored on the earliest
+        fetched minute bar (falling back to ``_history_window`` when unknown).
+        """
         del include_forming_bar
-        start = self._history_window(tm).date() - datetime.timedelta(days=60)
+        anchor = getattr(self, "_earliest_bar", None)
+        base = anchor.date() if anchor is not None else self._history_window(tm).date()
+        start = base - datetime.timedelta(days=self._daily_warmup_days())
         broker = self.broker
         getter = getattr(broker, "get_bars_range", None)
         if getter is not None:
@@ -261,6 +303,18 @@ class LightGBM30mStrategy(BaseStrategy):
             )
             return pl.DataFrame() if frame is None else frame
         return pl.DataFrame()
+
+    def _daily_warmup_days(self) -> int:
+        """Calendar-day history to fetch *before* the training window starts.
+
+        The longest built-in daily default is a 20-session rolling mean shifted by
+        5 sessions (``ma20_slope``) and a 5/20-session mean ratio
+        (``vol_ratio_5_20``), so the floor is 25 sessions.  Calendar days are
+        longer than sessions, so double it and add a holiday margin to keep the
+        window's very first decision bar warm.  Plugin daily features may need
+        more; documented preset warm-ups are expected to stay within this bound.
+        """
+        return DAILY_WARMUP_SESSIONS * 2 + 10
 
     # --------------------------------------------------------------- model
     def _close_decision(self, tm: datetime.datetime) -> CloseDecision:
@@ -314,8 +368,8 @@ class LightGBM30mStrategy(BaseStrategy):
         return self._panel
 
     def maybe_retrain(self, tm: datetime.datetime, elapsed_bars: int) -> bool:
-        """Retrain when the model is missing or the bar clock says it is due."""
-        elapsed = session_bars_since(self._last_retrain_slot, tm)
+        """Retrain when the model is missing or the decision-bar clock says it is due."""
+        elapsed = decision_bars_since(self._last_retrain_slot, tm, _calendar())
         due = self._model is None or elapsed >= self.retrain_bars
         del elapsed_bars
         if not due or self._panel is None:
@@ -326,9 +380,12 @@ class LightGBM30mStrategy(BaseStrategy):
             train_window_bars=self.train_window_bars,
             feature_ids=self.feature_ids,
             cross_interval_columns=self._cross_interval_columns,
+            embargo_bars=self.embargo_bars,
         )
         try:
-            self._model = MinuteRankModel(bindings=self._bindings).fit(rows)
+            self._model = MinuteRankModel(bindings=self._bindings).fit(
+                rows, embargo_bars=self.embargo_bars
+            )
         except InsufficientMinuteTrainingData as exc:
             self._retrain_reason = str(exc)
             self.log(f"暂不训练：{exc}", level="WARNING")
@@ -447,7 +504,8 @@ class LightGBM30mStrategy(BaseStrategy):
     def _retrain_due(self, tm: datetime.datetime) -> bool:
         if self._model is None or self._last_retrain_slot is None:
             return True
-        return session_bars_since(self._last_retrain_slot, tm) >= self.retrain_bars
+        elapsed = decision_bars_since(self._last_retrain_slot, tm, _calendar())
+        return elapsed >= self.retrain_bars
 
     def _publish(
         self,
@@ -522,7 +580,10 @@ class LightGBM30mStrategy(BaseStrategy):
         empty_slots = self.top_k - len(held)
         if empty_slots <= 0:
             return
-        budget = float(self.broker.cash) * 0.98 / empty_slots
+        cash_share = float(self.broker.cash) * 0.98 / empty_slots
+        # ``invest_amount`` is the per-slot ceiling; low cash still splits the
+        # available balance evenly across the empty slots.
+        budget = min(self.invest_amount, cash_share) if self.invest_amount > 0 else cash_share
         if budget <= 500.0:
             return
         bought = 0
@@ -537,7 +598,11 @@ class LightGBM30mStrategy(BaseStrategy):
 
 
 def session_bars_since(last: datetime.datetime | None, current: datetime.datetime) -> int:
-    """Count closed 30m bars between two instants (8 per session)."""
+    """Count closed 30m bars between two instants (8 per session, calendar days).
+
+    Retained for callers that only have wall-clock days; the strategy's retrain
+    clock uses :func:`decision_bars_since`, which counts trading sessions.
+    """
     if last is None:
         return 1 << 30
     days = max(0, (current.date() - last.date()).days)
@@ -545,6 +610,56 @@ def session_bars_since(last: datetime.datetime | None, current: datetime.datetim
     if days == 0 and current > last:
         same_day = int((current - last).total_seconds() // 1800)
     return days * 8 + same_day
+
+
+def slot_index(moment: datetime.datetime) -> int:
+    """Return the decision-slot ordinal (0–7) a 30m instant belongs to.
+
+    Slots skip the lunch break, so a *natural* half-hour delta is wrong:
+    ``11:30`` and ``13:30`` are one decision bar apart, not four.  A close-minus-n
+    decision (``14:57``) maps to the closing ``15:00`` slot, i.e. the same slot as
+    a final-close decision, so both surfaces advance the bar clock identically.
+    """
+    from quantide.service.local_minute_snapshot import MINUTE_SLOT_TIMES
+
+    wall = _naive(moment).time()
+    for index, slot in enumerate(MINUTE_SLOT_TIMES):
+        if wall <= slot:
+            return index
+    return len(MINUTE_SLOT_TIMES) - 1
+
+
+def decision_bars_since(
+    last: datetime.datetime | None,
+    current: datetime.datetime,
+    calendar: Any = None,
+) -> int:
+    """Count 30m decision bars between two instants.
+
+    A decision bar is an actual session slot, counted across **trading** sessions
+    and **slot ordinals**, not wall-clock time: the lunch break adds no bar
+    (``11:30 → 13:30`` is 1), and a weekend/holiday adds no bar either
+    (``Fri 15:00 → Mon 10:00`` is 1).  The exchange calendar supplies the session
+    delta; when it is unavailable the count falls back to calendar days rather
+    than silently treating a multi-day gap as zero.
+    """
+    if last is None:
+        return 1 << 30
+    last_wall = _naive(last)
+    current_wall = _naive(current)
+    last_slot = slot_index(last_wall)
+    current_slot = slot_index(current_wall)
+    if calendar is None:
+        day_gap = max(0, (current_wall.date() - last_wall.date()).days)
+        return max(0, day_gap * SLOTS_PER_SESSION + (current_slot - last_slot))
+    try:
+        prior_session = calendar.day_shift(last_wall.date(), 0)
+        current_session = calendar.day_shift(current_wall.date(), 0)
+        session_gap = calendar.count_trading_days(prior_session, current_session) - 1
+    except Exception:
+        session_gap = max(0, (current_wall.date() - last_wall.date()).days)
+    session_gap = max(0, int(session_gap))
+    return max(0, session_gap * SLOTS_PER_SESSION + (current_slot - last_slot))
 
 
 def _naive(tm: datetime.datetime) -> datetime.datetime:
@@ -575,5 +690,7 @@ __all__ = [
     "POOL_MAX",
     "POOL_MIN",
     "REQUIRED_DATASETS_30M",
+    "decision_bars_since",
     "session_bars_since",
+    "slot_index",
 ]

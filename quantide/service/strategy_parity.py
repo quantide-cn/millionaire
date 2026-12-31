@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from quantide.core.order_execution import stamp_submit_time
 from quantide.core.strategy import BaseStrategy
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.strategy_engine import (
@@ -265,7 +266,10 @@ def _replay_with_store(
         strategy_cls=strategy_class,
     )
     broker.settle_t1()
-    strategy = strategy_class(broker, config)
+    # Match the production shadow runner: never train in init(), and load the
+    # immutable model the scheduler would have published for each session.
+    shadow_config = {**config, "_shadow_mode": True}
+    strategy = strategy_class(broker, shadow_config)
     asyncio.run(strategy.init())
     sessions = _sessions(request)
     if on_window is not None:
@@ -280,11 +284,15 @@ def _replay_with_store(
     )
     strategy.broker = proxy
     if request.interval == "30m":
-        return _replay_intraday(strategy_class, broker, store, runtime_id, config, on_decision)
+        return _replay_intraday(
+            strategy_class, broker, store, runtime_id, shadow_config, on_decision
+        )
     if request.interval == "1M":
         return _replay_monthly(
-            strategy_class, broker, store, runtime_id, config, sessions, proxy, on_decision
+            strategy_class, broker, store, runtime_id, shadow_config, sessions, proxy, on_decision
         )
+    if sessions:
+        _seed_initial_model(strategy, sessions[0])
     previous: dt.date | None = None
     for day in sessions:
         broker._trade_date = day
@@ -423,13 +431,36 @@ def _month_frames(sessions: Sequence[dt.date]) -> list[dt.date]:
     return [frame for frame in frames if frame in allowed]
 
 
+def _seed_initial_model(strategy: BaseStrategy, day: dt.date) -> None:
+    """Publish a model trained on the prior session for the first replay day.
+
+    The production scheduler trains after the prior session's close, so the
+    first shadow session already has an effective model.  Without that seed the
+    paper replay would skip its first decision while the backtest takes it.
+    """
+    trainer = getattr(strategy, "train_model_for_day", None)
+    if not callable(trainer):
+        return
+    from quantide.data.models.calendar import calendar
+
+    try:
+        previous = calendar.day_shift(day, -1)
+    except Exception:
+        previous = day - dt.timedelta(days=1)
+    if previous >= day:
+        previous = day - dt.timedelta(days=1)
+    trainer(previous)
+
+
 def _train_if_scheduled(strategy: BaseStrategy, day: dt.date) -> None:
     """Publish a model for the next session, as the scheduler's retrain does.
 
     A paper account never trains inline: it loads whatever immutable model the
     scheduler last published. The replay has to do that publishing, or a
     strategy that is correct but has no model yet would look like it never
-    decides. ``train_model_for_day`` already persists the immutable artifact.
+    decides. ``train_model_for_day`` already persists the immutable artifact;
+    a successful run must reset the trading-day retrain cadence just like the
+    backtest path does, or the paper side would retrain every day afterwards.
     """
     trainer = getattr(strategy, "train_model_for_day", None)
     if not callable(trainer):
@@ -437,7 +468,11 @@ def _train_if_scheduled(strategy: BaseStrategy, day: dt.date) -> None:
     due = getattr(strategy, "_should_retrain", None)
     if callable(due) and not due(day):
         return
-    trainer(day)
+    if trainer(day) is False:
+        return
+    mark = getattr(strategy, "_mark_retrained", None)
+    if callable(mark):
+        mark()
 
 
 def _prepare_day(broker: _RecordingShadowBroker, previous: dt.date | None, day: dt.date) -> None:
@@ -535,13 +570,12 @@ def _drain_bar_intents(
         claimed = store.claim_next_open_intent(row["intent_id"])
         if claimed is None:
             continue
-        kwargs = dict(claimed.get("kwargs") or {})
         # The intent records the signal bar's time; the fill belongs to the
         # target bar, so the execution time must be replaced, not appended.
-        kwargs["order_time"] = slot
+        args, kwargs = stamp_submit_time(tuple(claimed["args"]), claimed["kwargs"], slot)
         method = getattr(broker, str(claimed["method"]))
         try:
-            asyncio.run(method(*(claimed.get("args") or []), **kwargs))
+            asyncio.run(method(*args, **kwargs))
         except Exception as exc:
             store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
             continue
@@ -579,24 +613,9 @@ def _apply_corporate_actions(broker: ShadowBroker, previous: dt.date, day: dt.da
     the new session opens; paper trading must use the same rule or the two
     paths would disagree on quantity for reasons that are not the strategy's.
     """
-    from quantide.data.models.daily_bars import daily_bars
-    from quantide.service.backtest_broker import _adjust_held_position_factors
+    from quantide.service.session_factors import apply_factors
 
-    held = {asset: pos for asset, pos in broker._positions.items() if float(pos.shares or 0) > 0}
-    if not held:
-        return
-    frame = daily_bars.get_close_adjust_factor(list(held), previous, day)
-    if frame is None or frame.is_empty():
-        return
-    factors: dict[str, dict[dt.date, float]] = {}
-    for row in frame.iter_rows(named=True):
-        moment = row["date"]
-        if moment not in (previous, day):
-            continue
-        adjust = float(row.get("adjust") or 0.0)
-        if adjust > 0:
-            factors.setdefault(str(row["asset"]), {})[moment] = adjust
-    _adjust_held_position_factors(held, factors, previous, day)
+    apply_factors(broker._positions, previous, day)
 
 
 def _liquidate(
@@ -637,11 +656,10 @@ def _settle_intents(
         claimed = store.claim_next_open_intent(row["intent_id"])
         if claimed is None:
             continue
-        kwargs = dict(claimed.get("kwargs") or {})
-        kwargs["order_time"] = order_time
+        args, kwargs = stamp_submit_time(tuple(claimed["args"]), claimed["kwargs"], order_time)
         method = getattr(broker, str(claimed["method"]))
         try:
-            asyncio.run(method(*(claimed.get("args") or []), **kwargs))
+            asyncio.run(method(*args, **kwargs))
         except Exception as exc:  # a refused intent is a fact, not a crash
             store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
             continue

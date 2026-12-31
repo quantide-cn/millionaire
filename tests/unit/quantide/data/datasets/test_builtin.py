@@ -12,6 +12,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from quantide.data.datasets import builtin_fetch
 from quantide.data.datasets.builtin import (
     BAOSTOCK_CAPABILITIES,
     TUSHARE_CAPABILITIES,
@@ -100,7 +101,9 @@ def test_tushare_limit_mapping_passes_contract():
 
 
 def test_tushare_limit_missing_value_is_null_not_zero():
-    raw = _fixture("tushare_stk_limit").with_columns(pl.lit(None, dtype=pl.Float64).alias("up_limit"))
+    raw = _fixture("tushare_stk_limit").with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("up_limit")
+    )
     frame = map_tushare_limit(raw)
     assert frame["up_limit"].null_count() == frame.height
     assert set(frame["status"].to_list()) == {"unpublished"}
@@ -180,6 +183,65 @@ def test_vendor_errors_are_classified(message, expected):
     assert isinstance(classify_vendor_error(Exception(message)), expected)
 
 
+def test_tushare_full_market_reads_use_bounded_trade_day_requests(monkeypatch):
+    """Empty asset scope uses market-by-day calls instead of a giant history read."""
+    import pandas as pd
+
+    from quantide.data.datasets.ports import DatasetRequest
+
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    class _FakePro:
+        def __getattr__(self, method):
+            def call(**kwargs):
+                calls.append((method, kwargs))
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["600519.SH"],
+                        "trade_date": [kwargs.get("trade_date")],
+                        "adj_factor": [1.0],
+                        "up_limit": [11.0],
+                        "down_limit": [9.0],
+                        "open": [10.0],
+                        "high": [10.0],
+                        "low": [10.0],
+                        "close": [10.0],
+                        "vol": [100.0],
+                        "amount": [1000.0],
+                    }
+                )
+
+            return call
+
+    monkeypatch.setattr(builtin_fetch, "_pro", lambda: _FakePro())
+    request = DatasetRequest(
+        dataset="bars:1d",
+        markets=("SH",),
+        start="2024-01-01",
+        end="2024-01-03",
+    )
+
+    for dataset, function_name in (
+        ("bars:1d", "fetch_tushare_bars"),
+        ("adj_factor", "fetch_tushare_adjust"),
+        ("limit_price", "fetch_tushare_limit"),
+    ):
+        calls.clear()
+        current_request = DatasetRequest(
+            dataset=dataset,
+            markets=request.markets,
+            start=request.start,
+            end=request.end,
+        )
+        frame = getattr(builtin_fetch, function_name)(current_request)
+        assert frame.height == 3
+        assert [item[1] for item in calls] == [
+            {"trade_date": "20240101"},
+            {"trade_date": "20240102"},
+            {"trade_date": "20240103"},
+        ]
+
+
 def test_every_capability_dataset_is_canonical():
     for capability in TUSHARE_CAPABILITIES + BAOSTOCK_CAPABILITIES:
         assert capability.dataset in ALL_DATASETS
@@ -211,12 +273,27 @@ def _sample_as_raw_tushare_daily(markets: tuple[str, ...]) -> pl.DataFrame:
     )
 
 
+def _sample_as_raw_tushare_aux(dataset: str, fields: dict[str, str]) -> pl.DataFrame:
+    from quantide.data.datasets.samples import read_sample
+
+    sample = read_sample("bars:1d")
+    source = read_sample(dataset).join(
+        sample.select(["date", "asset"]).unique(), on=["date", "asset"], how="semi"
+    )
+    expressions = [
+        pl.col("asset").alias("ts_code"),
+        pl.col("date").cast(pl.Utf8).str.replace_all("-", "").alias("trade_date"),
+    ]
+    expressions.extend(pl.col(source_name).alias(target) for source_name, target in fields.items())
+    return source.select(expressions)
+
+
 @pytest.mark.parametrize("markets", [("SH",), ("SZ",), ("SH", "SZ"), ("SH", "SZ", "BJ")])
 def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
     """AC-5225 (Shanghai/Shenzhen part): real read path, full L1/L2/L3 -> PASS.
 
-    ``fetch_tushare_bars`` is replaced with the bundled sample reshaped into
-    Tushare's raw column names; everything after the HTTP call is production
+    ``fetch_tushare_*`` are replaced with the bundled sample reshaped into
+    Tushare's raw column names; everything after the HTTP calls is production
     code.  Beijing alone is expected INCONCLUSIVE under D-37 and is pinned in
     ``test_sample_case_coverage.py`` instead.
     """
@@ -227,13 +304,33 @@ def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
 
     raw = _sample_as_raw_tushare_daily(markets)
     monkeypatch.setattr(builtin_fetch, "fetch_tushare_bars", lambda request: raw)
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_adjust",
+        lambda request: _sample_as_raw_tushare_aux("adj_factor", {"adjust": "adj_factor"}),
+    )
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_limit",
+        lambda request: _sample_as_raw_tushare_aux(
+            "limit_price", {"up_limit": "up_limit", "down_limit": "down_limit"}
+        ),
+    )
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_st",
+        lambda request: _sample_as_raw_tushare_aux("st_status", {"is_st": "is_st"}).filter(
+            pl.col("is_st")
+        ),
+    )
     sample = read_sample("bars:1d")
     capability = DatasetCapability(dataset="bars:1d", markets=markets, interval="1d")
+    assets = tuple(sorted(sample["asset"].unique().to_list()))
     checks, coverage, first = evaluate_provider(
         provider_id="tushare",
         capability=capability,
-        request=DatasetRequest(dataset="bars:1d", markets=markets, interval="1d"),
-        read=builtin.tushare_read,
+        request=DatasetRequest(dataset="bars:1d", markets=markets, assets=assets, interval="1d"),
+        read=builtin.TUSHARE_PROVIDER.read_bars_1d,
         samples=load_manifest(),
         sample_frames={"bars:1d": sample},
     )

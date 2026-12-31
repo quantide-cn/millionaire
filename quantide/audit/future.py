@@ -9,7 +9,7 @@ import math
 import random
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import IO, Any, cast
 
 import polars as pl
 
@@ -58,6 +58,23 @@ class PerturbationResult:
     first_difference: dict[str, Any] = field(default_factory=dict)
 
 
+class _DigestSink(io.RawIOBase):
+    """Hash IPC bytes as they are written, without buffering the whole frame."""
+
+    def __init__(self) -> None:
+        self._digest = hashlib.sha256()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, block: Any) -> int:
+        self._digest.update(block)
+        return len(block)
+
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
+
+
 def frame_digest(frame: pl.DataFrame) -> str:
     """Return a content digest that ignores buffer layout, not just values.
 
@@ -65,14 +82,26 @@ def frame_digest(frame: pl.DataFrame) -> str:
     different IPC bytes when one keeps a source validity bitmap or a multi-chunk
     layout — e.g. a filtered prefix of a column that had nulls later on.  The
     future-invariance check compares digests, so hashing raw bytes would report a
-    spurious leak (the built-in ``m30_limit_distance`` hit exactly that).  Gather
+    spurious leak (the built-in ``m30_limit_distance`` hit exactly that). Rechunk
     into one fresh, tightly packed copy first; it is content-preserving and
     leaves genuinely different frames different.
+
+    The copy is hashed as a stream: a 10M-row audit otherwise holds both the
+    canonical frame and its complete IPC serialization in memory at once.
     """
-    canonical = frame.gather(pl.arange(frame.height, eager=True)) if frame.height else frame
-    buffer = io.BytesIO()
-    canonical.write_ipc(buffer, compression="uncompressed")
-    return hashlib.sha256(buffer.getvalue()).hexdigest()
+    if frame.height:
+        # ``rechunk`` does not consistently discard an all-valid validity
+        # bitmap across the Arrow versions used by our supported runners. The
+        # native implode/explode round trip clears retained validity buffers
+        # while preserving row order, nulls and dtypes.
+        canonical = frame.select(
+            [pl.col(column).implode().explode().alias(column) for column in frame.columns]
+        ).rechunk()
+    else:
+        canonical = frame
+    sink = _DigestSink()
+    canonical.write_ipc(cast(IO[bytes], sink), compression="uncompressed")
+    return sink.hexdigest()
 
 
 def _as_datetime(value: Any, *, end_of_day: bool) -> dt.datetime:
@@ -117,29 +146,8 @@ def _aligned_cutoff(series: pl.Series, cutoff: Any) -> tuple[pl.Series, Any]:
     return series.dt.convert_time_zone("UTC"), limit.astimezone(dt.UTC)
 
 
-def _strictly_after(series: pl.Series, limit: Any) -> list[int]:
-    """Row indices whose value is strictly after ``limit``; nulls never match."""
-    return [int(index) for index in series.gt(limit).fill_null(False).arg_true().to_list()]
-
-
-def _future_rows(frame: pl.DataFrame, cutoff: Any, available_col: str) -> list[int]:
-    """Return row indices whose availability is strictly after the cutoff.
-
-    Date and microsecond-or-coarser naive Datetime columns take a vectorized
-    comparison; tz-aware dtypes, nanosecond columns (whose Python conversion
-    historically truncates to microseconds) and exotic dtypes keep the
-    per-value contract so the comparison semantics stay identical.
-    """
-    if available_col not in frame.columns:
-        raise ValueError(f"frame missing availability column: {available_col}")
-    series = frame[available_col]
-    dtype = series.dtype
-    if dtype == pl.Date:
-        _, limit = _aligned_cutoff(series, cutoff)
-        return _strictly_after(series, limit)
-    if isinstance(dtype, pl.Datetime) and dtype.time_zone is None and dtype.time_unit != "ns":
-        aligned, limit = _aligned_cutoff(series, cutoff)
-        return _strictly_after(aligned, limit)
+def _scalar_future_rows(series: pl.Series, cutoff: Any) -> list[int]:
+    """Per-value contract for dtypes Polars cannot compare without conversion."""
     values = series.to_list()
     return [
         index
@@ -150,6 +158,37 @@ def _future_rows(frame: pl.DataFrame, cutoff: Any, available_col: str) -> list[i
 
 def _is_null(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
+
+
+def _future_positions(frame: pl.DataFrame, cutoff: Any, available_col: str) -> pl.Series:
+    """Row indices strictly after ``cutoff`` as a UInt32 Series for scatter/gather.
+
+    ``perturb_frame`` scatters replacements and ``_changed_cells`` gathers both
+    sides at exactly these rows.  A Python index list makes Polars copy it into
+    a temporary index column on every call; keeping one UInt32 Series avoids
+    that rebuild for each numeric column of a multi-million-row panel.
+
+    Date and microsecond-or-coarser naive Datetime columns take a vectorized
+    comparison; tz-aware dtypes, nanosecond columns (whose Python conversion
+    historically truncates to microseconds) and exotic dtypes keep the
+    per-value contract so the comparison semantics stay identical.
+    """
+    if available_col not in frame.columns:
+        raise ValueError(f"frame missing availability column: {available_col}")
+    series = frame[available_col]
+    dtype = series.dtype
+    if dtype == pl.Date or (
+        isinstance(dtype, pl.Datetime) and dtype.time_zone is None and dtype.time_unit != "ns"
+    ):
+        aligned, limit = _aligned_cutoff(series, cutoff)
+        return cast(pl.Series, aligned.gt(limit).fill_null(False).arg_true())
+    rows = _scalar_future_rows(series, cutoff)
+    return pl.Series("row", rows, dtype=pl.UInt32, strict=False)
+
+
+def _future_rows(frame: pl.DataFrame, cutoff: Any, available_col: str) -> list[int]:
+    """Return row indices whose availability is strictly after the cutoff."""
+    return [int(index) for index in _future_positions(frame, cutoff, available_col).to_list()]
 
 
 def _bounds(series: pl.Series) -> tuple[float, float]:
@@ -163,6 +202,9 @@ def _bounds(series: pl.Series) -> tuple[float, float]:
             return 0.0, 0.0
         return min(finite), max(finite)
     values = series.cast(pl.Float64)
+    if values.len() > 0 and values.null_count() == 0 and values.is_finite().all():
+        # Fast path: no null/NaN/inf, so min/max need no filtered copy.
+        return (cast(float, values.min()), cast(float, values.max()))
     values = values.filter(values.is_finite())
     if values.len() == 0:
         return 0.0, 0.0
@@ -179,21 +221,60 @@ def _replacements(
     positive: bool,
     column: str,
     count: int,
+    *,
+    integer: bool = False,
 ) -> list[Any]:
+    def constant(value: float) -> list[Any]:
+        return [round(value) if integer else value] * count
+
     low, high = _bounds(series)
     if mode == "zero":
-        return [max(1.0, low) if positive else 0.0] * count
+        return constant(max(1.0, low) if positive else 0.0)
     if mode == "extreme":
-        base = max(abs(low), abs(high), 1.0)
-        return [base * 10.0] * count
-    if mode == "random":
-        minimum = max(low, 1e-6) if positive else low
-        if high <= minimum:
-            value = max(minimum, 1.0) if positive else 0.0
-            return [value] * count
-        generator = random.Random(f"{seed}:{column}")
-        return [generator.uniform(minimum, high) for _ in range(count)]
-    raise ValueError(f"unknown perturbation mode: {mode}")
+        return constant(max(abs(low), abs(high), 1.0) * 10.0)
+    if mode != "random":
+        raise ValueError(f"unknown perturbation mode: {mode}")
+    minimum = max(low, 1e-6) if positive else low
+    if high <= minimum:
+        return constant(max(minimum, 1.0) if positive else 0.0)
+    generator = random.Random(f"{seed}:{column}")
+    if integer:
+        return [round(generator.uniform(minimum, high)) for _ in range(count)]
+    return [generator.uniform(minimum, high) for _ in range(count)]
+
+
+def _perturb_at_positions(
+    frame: pl.DataFrame,
+    positions: pl.Series,
+    mode: str,
+    seed: int,
+    *,
+    available_col: str,
+    positive_columns: Iterable[str],
+) -> pl.DataFrame:
+    """Perturb exactly ``positions``; callers reuse one index Series per cutoff."""
+    if positions.len() == 0:
+        return frame.clone()
+    positive = set(positive_columns)
+    result = frame
+    changed = False
+    for column in frame.columns:
+        dtype = frame[column].dtype
+        if column == available_col or dtype not in NUMERIC_DTYPES:
+            continue
+        replacements = _replacements(
+            frame[column],
+            mode,
+            seed,
+            column in positive,
+            column,
+            positions.len(),
+            integer=dtype in INTEGER_DTYPES,
+        )
+        scattered = frame[column].scatter(positions, pl.Series(column, replacements, dtype=dtype))
+        result = result.with_columns(scattered.alias(column))
+        changed = True
+    return result if changed else frame.clone()
 
 
 def perturb_frame(
@@ -206,25 +287,17 @@ def perturb_frame(
     positive_columns: Iterable[str] = (),
 ) -> pl.DataFrame:
     """Perturb numeric future rows; identity and categorical columns stay intact."""
-    future = _future_rows(frame, cutoff, available_col)
-    if not future:
+    positions = _future_positions(frame, cutoff, available_col)
+    if positions.len() == 0:
         return frame.clone()
-    positive = set(positive_columns)
-    result = frame
-    changed = False
-    for column in frame.columns:
-        dtype = frame[column].dtype
-        if column == available_col or dtype not in NUMERIC_DTYPES:
-            continue
-        replacements = _replacements(
-            frame[column], mode, seed, column in positive, column, len(future)
-        )
-        if dtype in INTEGER_DTYPES:
-            replacements = [round(value) for value in replacements]
-        scattered = frame[column].scatter(future, pl.Series(column, replacements, dtype=dtype))
-        result = result.with_columns(scattered.alias(column))
-        changed = True
-    return result if changed else frame.clone()
+    return _perturb_at_positions(
+        frame,
+        positions,
+        mode,
+        seed,
+        available_col=available_col,
+        positive_columns=positive_columns,
+    )
 
 
 def _before_cutoff(frame: pl.DataFrame, date_col: str, cutoff: Any) -> pl.DataFrame:
@@ -336,13 +409,13 @@ def _numeric_columns(frame: pl.DataFrame, available_col: str) -> list[str]:
 def _changed_cells(
     original: pl.DataFrame,
     perturbed: pl.DataFrame,
-    indices: list[int],
+    indices: pl.Series,
     columns: list[str],
 ) -> int:
     changed = 0
     for column in columns:
-        before = original[column].gather(indices)
-        after = perturbed[column].gather(indices)
+        before = original[column][indices]
+        after = perturbed[column][indices]
         different = (before != after) | (before.is_null() != after.is_null())
         changed += int(different.fill_null(False).sum())
     return changed
@@ -383,10 +456,10 @@ def _run_perturbation(
     seed: int,
     options: _RunOptions,
 ) -> PerturbationResult:
-    future = _future_rows(frame, options.cutoff, options.available_col)
+    positions = _future_positions(frame, options.cutoff, options.available_col)
     compared_rows = options.baseline.height
     evidence = effective_values(options.baseline)
-    if not future:
+    if positions.len() == 0:
         return PerturbationResult(
             mode=mode,
             seed=seed,
@@ -398,9 +471,9 @@ def _run_perturbation(
             compared_rows=compared_rows,
             effective_values=evidence,
         )
-    perturbed = perturb_frame(
+    perturbed = _perturb_at_positions(
         frame,
-        options.cutoff,
+        positions,
         mode,
         seed,
         available_col=options.available_col,
@@ -409,7 +482,7 @@ def _run_perturbation(
     changed = _changed_cells(
         frame,
         perturbed,
-        future,
+        positions,
         _numeric_columns(frame, options.available_col),
     )
     if not changed:
@@ -420,7 +493,7 @@ def _run_perturbation(
             message="perturbation did not change any input value",
             expected_digest=options.expected_digest,
             actual_digest=options.expected_digest,
-            perturbed_rows=len(future),
+            perturbed_rows=positions.len(),
             changed_cells=0,
             compared_rows=compared_rows,
             effective_values=evidence,
@@ -434,8 +507,61 @@ def _run_perturbation(
         message="" if passed else "future rows changed pre-cutoff output",
         expected_digest=options.expected_digest,
         actual_digest=actual_digest,
-        perturbed_rows=len(future),
+        perturbed_rows=positions.len(),
         changed_cells=changed,
+        compared_rows=compared_rows,
+        effective_values=evidence,
+        first_difference=(
+            {} if passed else _first_difference(options.baseline, output, options.date_col)
+        ),
+    )
+
+
+def _run_prefix_truncation(
+    frame: pl.DataFrame,
+    options: _RunOptions,
+) -> PerturbationResult:
+    """Recompute with unavailable rows removed, catching non-numeric leaks.
+
+    Numeric perturbation is useful for proving that price changes after the
+    cutoff do not matter, but it leaves dates, categories, row counts and
+    availability metadata intact.  A prefix run is the complementary causal
+    check: the pipeline must produce the same pre-cutoff result when every row
+    unavailable at the cutoff is removed entirely.
+    """
+    positions = _future_positions(frame, options.cutoff, options.available_col)
+    compared_rows = options.baseline.height
+    evidence = effective_values(options.baseline)
+    if positions.len() == 0:
+        return PerturbationResult(
+            mode="prefix",
+            seed=0,
+            passed=False,
+            message="no future rows to remove at this cutoff",
+            expected_digest=options.expected_digest,
+            actual_digest=options.expected_digest,
+            compared_rows=compared_rows,
+            effective_values=evidence,
+        )
+    future = {int(index) for index in positions.to_list()}
+    keep = [index for index in range(frame.height) if index not in future]
+    prefix = frame.head(0) if not keep else frame[keep]
+    output, actual_digest = _output_result(prefix, options)
+    # IPC digests can retain different validity-buffer layouts after deleting
+    # rows even when Polars considers the frames equal.  Prefix comparison is
+    # about logical values and schema, so use the frame equality contract here.
+    passed = options.baseline.equals(output)
+    if passed:
+        actual_digest = options.expected_digest
+    return PerturbationResult(
+        mode="prefix",
+        seed=0,
+        passed=passed,
+        message="" if passed else "removing future rows changed pre-cutoff output",
+        expected_digest=options.expected_digest,
+        actual_digest=actual_digest,
+        perturbed_rows=positions.len(),
+        changed_cells=positions.len(),
         compared_rows=compared_rows,
         effective_values=evidence,
         first_difference=(
@@ -454,6 +580,7 @@ def assert_future_invariance(
     date_col: str = "date",
     available_col: str = "available_at",
     positive_columns: Iterable[str] = (),
+    include_prefix: bool = False,
 ) -> list[PerturbationResult]:
     baseline = _before_cutoff(pipeline(frame), date_col, cutoff)
     options = _RunOptions(
@@ -465,7 +592,10 @@ def assert_future_invariance(
         available_col=available_col,
         positive_columns=tuple(positive_columns),
     )
-    return [_run_perturbation(frame, mode, seed, options) for mode in modes for seed in seeds]
+    results = [_run_perturbation(frame, mode, seed, options) for mode in modes for seed in seeds]
+    if include_prefix:
+        results.append(_run_prefix_truncation(frame, options))
+    return results
 
 
 def cutoff_from_frame(frame: pl.DataFrame, date_col: str = "date") -> Any:

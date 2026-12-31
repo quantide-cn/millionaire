@@ -25,9 +25,23 @@ from tests.e2e.support.system_settings_session import (
     _reset_market_data_hub,
     _seed_initialized_state,
     _seed_market_data,
+    offline_startup_maintenance,
     system_settings_e2e_session,
 )
 from tests.e2e.support.tushare_stub import patched_tushare_fetcher
+
+
+def _copy_minimal_bars(source: Path, target: Path) -> None:
+    """Project the legacy one-day fixture onto the current daily store schema."""
+    import polars as pl
+
+    from quantide.data.datasets.schema import DAILY_STORAGE_SCHEMA
+    from quantide.data.schema_projection import project_schema
+
+    bars = pl.read_parquet(source)
+    if "adjust_factor" in bars.columns:
+        bars = bars.rename({"adjust_factor": "adjust"})
+    project_schema(bars, DAILY_STORAGE_SCHEMA).write_parquet(target)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -50,7 +64,10 @@ def _isolate_committed_assets(tmp_path_factory: pytest.TempPathFactory) -> Itera
         target = cache / relative
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            if relative.as_posix() == "e2e/fixtures/minimal_assets/2024_bars_ext_cols.parquet":
+                _copy_minimal_bars(source, target)
+            else:
+                shutil.copy2(source, target)
         return target
 
     original_calendar_load = calendar_cls.load
@@ -147,7 +164,7 @@ def initialized_client() -> Iterator[TestClient]:
         _reset_global_state()
         _seed_market_data(market_home)
 
-        with patched_tushare_fetcher():
+        with patched_tushare_fetcher(), offline_startup_maintenance():
             app = create_app(
                 app_config_dir=app_config_dir,
                 enforce_single_instance=False,

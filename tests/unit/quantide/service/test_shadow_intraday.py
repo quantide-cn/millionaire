@@ -150,6 +150,18 @@ def test_30m_ledger_replays_full_day_t1_gap_and_restart(tmp_path, monkeypatch):
     assert bars[-1]["trades"], "14:30 next_open intent should fill at 15:00"
 
     del frames[_slot(28, 11, 0)]
+    reference = "quantide.service.session_factors.daily_bars.get_close_adjust_factor"
+    monkeypatch.setattr(reference, lambda *a: pl.DataFrame())
+    assert runner.run(runtime, slots[8]) == 0
+    assert store.get_run("paper:p1")["last_tracking_slot"] == bar_slot_text(slots[7])
+    proof = pl.DataFrame(
+        {
+            "date": [slots[7].date(), slots[8].date()],
+            "asset": ["000001.SZ"] * 2,
+            "adjust": [1.0] * 2,
+        }
+    )
+    monkeypatch.setattr(reference, lambda *a: proof)
     assert runner.run(runtime, _slot(28, 10, 0)) == 1
     assert runner.run(runtime, _slot(28, 10, 30)) == 1
     assert runner.run(runtime, _slot(28, 11, 30)) == 0
@@ -443,7 +455,8 @@ def test_shadow_signal_record_does_not_change_the_bar_ledger(tmp_path) -> None:
     assert store.get_bar("paper:p1", bar_slot_text(slot), source="actual") is None
 
 
-def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monkeypatch):
+@pytest.mark.parametrize("positional", [False, True])
+def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monkeypatch, positional):
     """Shadow lunch fills persist the bucket open instant and price."""
     store = TrackingStore(tmp_path / "shadow-open-clock.db")
     slot = _slot(27, 11, 30)
@@ -500,7 +513,10 @@ def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monke
         async def on_bar(self, bar):
             self._decision = None
             if bar == _slot(27, 11, 30):
-                await self.broker.buy_amount("000001.SZ", 10000)
+                if positional:
+                    await self.broker.buy_amount("000001.SZ", 10000, 0, bar)
+                else:
+                    await self.broker.buy_amount("000001.SZ", 10000)
 
     class _Loader:
         @staticmethod

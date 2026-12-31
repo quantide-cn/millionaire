@@ -25,14 +25,13 @@ duties, not an OS security sandbox (D-50).
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from quantide.data.datasets.provider_env import missing_environment_error
 from quantide.service.process_runner import (
     CANCELLED,
     FAILED,
@@ -41,6 +40,16 @@ from quantide.service.process_runner import (
     TIMEOUT,
     isolated_cwd,
     run_isolated,
+)
+from quantide.service.provider_request_plan import (
+    _canonical_request,
+    _requests_from_scope,
+    _run_scope,
+    _write_boundary_record,
+    portable_filename,
+    request_digest,
+    request_identity,
+    request_key,
 )
 
 if TYPE_CHECKING:
@@ -91,79 +100,12 @@ def scrub_environment() -> None:
 
 
 def _prepare_child(payload: dict[str, Any]) -> None:
-    """Scrub sample env, bind the caller's profile, then isolate the cwd.
-
-    The spawned child does not inherit the parent's in-process config-directory
-    override, so it is passed explicitly; without it a web discovery would scan
-    the developer's real profile instead of the active one.
-    """
+    """Scrub sample env and bind the caller's profile (the child cannot inherit it)."""
     from quantide.config.paths import set_app_config_dir_override
 
     scrub_environment()
-    config_home = str(payload.get("config_home") or "").strip()
-    if config_home:
+    if config_home := str(payload.get("config_home") or "").strip():
         set_app_config_dir_override(config_home)
-
-
-# ---------------------------------------------------------------------------
-# Request identity and portable artefact names.
-# ---------------------------------------------------------------------------
-
-#: Anything that is not an ASCII letter/digit is replaced in the readable part
-#: of a file name.  ``:`` is invalid on Windows, so it must never appear.
-_UNSAFE = re.compile(r"[^A-Za-z0-9]+")
-
-
-def request_identity(
-    dataset: str,
-    market: str | None,
-    interval: str | None,
-    start: str | None,
-    end: str | None,
-) -> dict[str, Any]:
-    """Return the canonical identity of one complete provider request."""
-    return {
-        "dataset": dataset,
-        "market": market,
-        "interval": interval,
-        "start": start,
-        "end": end,
-    }
-
-
-def request_digest(spec: RequestSpec) -> str:
-    """Stable digest over the full request identity (window included)."""
-    canonical = json.dumps(
-        {
-            "dataset": spec["dataset"],
-            "market": spec.get("market"),
-            "interval": spec.get("interval"),
-            "start": spec.get("start"),
-            "end": spec.get("end"),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-
-
-def request_key(spec: RequestSpec) -> str:
-    """Build a stable key for one complete request (dataset/market/interval/window)."""
-    return request_digest(spec)
-
-
-def portable_filename(spec: RequestSpec) -> str:
-    """Allocate a Windows-safe, unique file name for one request.
-
-    The readable stem strips ``:`` and other non-alphanumerics (so ``bars:1d``
-    becomes ``bars_1d``); the digest disambiguates windows and guarantees the
-    name is unique and portable across filesystems.
-    """
-    dataset = _UNSAFE.sub("_", str(spec["dataset"])).strip("_") or "dataset"
-    market = _UNSAFE.sub("_", str(spec.get("market") or "all")).strip("_") or "all"
-    interval = _UNSAFE.sub("_", str(spec.get("interval") or "na")).strip("_") or "na"
-    return f"{dataset}_{market}_{interval}__{request_digest(spec)}.parquet"
 
 
 # ---------------------------------------------------------------------------
@@ -183,20 +125,34 @@ def _resolve_child_provider(provider_id_or_path: str, directory: str | None) -> 
     return discover_providers(directory).get(provider_id_or_path)
 
 
-def _write_one_shard(provider: Any, spec: RequestSpec, target: Path) -> dict[str, Any]:
-    """Read one parent-planned request and write its bounded parquet to ``target``."""
-    from quantide.data.datasets.ports import DatasetRequest
-    from quantide.data.datasets.schema import empty_frame
+def _apply_child_provider_env(payload: dict[str, Any], provider: Any) -> None:
+    """Inject only the credentials the resolved provider declared in its contract."""
+    from quantide.data.datasets.provider_env import apply_provider_environment
 
-    request = DatasetRequest(
-        dataset=spec["dataset"],
-        markets=(spec["market"],) if spec.get("market") else (),
-        start=spec.get("start"),
-        end=spec.get("end"),
-        interval=spec.get("interval"),
-    )
+    del payload
+    apply_provider_environment(provider)
+
+
+def _mount_provider_private_site(provider: str) -> None:
+    """Mount one provider's private site-packages in this isolated child."""
+    from quantide.data.datasets.provider_envs import mount_child_provider_site
+
+    mount_child_provider_site(provider)
+
+
+def _write_one_shard(
+    provider: Any, spec: RequestSpec, target: Path, scope: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Read one parent-planned request and write its bounded parquet to ``target``."""
+    from quantide.data.datasets.schema import empty_frame
+    from quantide.data.datasets.scope import read_sample_window, scope_frames_from_rows
+    from quantide.service.provider_request_plan import shard_request
+
+    request = shard_request(spec)
     try:
-        frame = provider.read(request)
+        rows = (scope or {}).get("st_status") if request.dataset == "st_status" else None
+        sample = scope_frames_from_rows({"st_status": rows})["st_status"] if rows else None
+        frame = read_sample_window(provider.ports().read, request, sample)
     except Exception as exc:  # provider crash becomes classified data
         return {
             "status": "error",
@@ -229,6 +185,12 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"找不到 Provider：{payload['provider']}",
         }
     meta = provider_metadata(provider).as_dict()
+    _apply_child_provider_env(payload, provider)
+    if (blocked := missing_environment_error(provider, meta)) is not None:
+        return blocked
+    from quantide.data.datasets.ports import effective_capabilities
+
+    effective = effective_capabilities(provider.capabilities, provider.unavailable_reasons)
     # Static scan (Step 1) still runs first; a hit refuses before any data.
     scan = scan_file(provider.path)
     if not scan.ok:
@@ -246,53 +208,26 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
     # read is authorised, so the provider never chooses a read location.
     out_dir = Path(payload["out_dir"])
     written: list[dict[str, Any]] = []
-    for capability in provider.capabilities:
-        markets = tuple(sorted(capability.normalized_markets())) or (None,)
-        for market in markets:
-            spec = request_identity(
-                capability.dataset, market, capability.interval, capability.start, capability.end
-            )
-            target = out_dir / portable_filename(spec)
-            result = _write_one_shard(provider, spec, target)
-            if result["status"] != "ok":
-                return result
-            written.append(
-                {
-                    "key": request_key(spec),
-                    "request": spec,
-                    "path": str(target),
-                    "rows": result["rows"],
-                    "bytes": result["bytes"],
-                }
-            )
+    for spec in _requests_from_scope(effective, payload.get("scope")):
+        target = out_dir / portable_filename(spec)
+        result = _write_one_shard(provider, spec, target, payload.get("scope"))
+        if result["status"] != "ok":
+            return result
+        written.append(
+            {
+                "key": request_key(spec),
+                "request": spec,
+                "path": str(target),
+                "rows": result["rows"],
+                "bytes": result["bytes"],
+            }
+        )
     return {
         "status": "produced",
         "provider_id": provider.provider_id,
         "metadata": meta,
         "shards": written,
     }
-
-
-def _write_boundary_record(payload: dict[str, Any]) -> None:
-    """Write this child's module boundary and PID if the caller asked for it.
-
-    Used by acceptance tests to prove the produce/compare duties import disjoint
-    module sets inside the *real* spawned process, not a same-interpreter diff.
-    """
-    path = str(payload.get("boundary_record") or "").strip()
-    if not path:
-        return
-    import json as _json
-    import sys
-
-    record = {
-        "pid": os.getpid(),
-        "has_samples": "quantide.data.datasets.samples" in sys.modules,
-        "has_compare": "quantide.data.datasets.compare" in sys.modules,
-        "has_provider": any(name.startswith("quantide_provider_") for name in sys.modules),
-    }
-    with open(path, "w", encoding="utf-8") as handle:
-        _json.dump(record, handle)
 
 
 def _produce_child(payload: dict[str, Any]) -> dict[str, Any]:
@@ -303,6 +238,7 @@ def _produce_child(payload: dict[str, Any]) -> dict[str, Any]:
     records the module set after it returns.
     """
     _prepare_child(payload)
+    _mount_provider_private_site(payload["provider"])
     with isolated_cwd():
         result = _produce_inside(payload)
     _write_boundary_record(payload)
@@ -349,27 +285,22 @@ def _evaluate_one_shard(
     provider_id: str,
     manifest: Any,
     sample_frames: dict[DatasetId, pl.DataFrame],
+    unavailable_reasons: dict[str, str] | None = None,
 ) -> tuple[list[Any], Any, Any]:
     """Evaluate L1/L2/L3 for one shard; return its checks, coverage and first diff."""
-    from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import evaluate_provider
+    from quantide.service.provider_request_plan import shard_request
 
-    spec = shard["request"]
-    markets = (spec["market"],) if spec.get("market") else ()
+    request = shard_request(shard["request"])
     capability = DatasetCapability(
-        dataset=spec["dataset"],
-        markets=markets,
-        interval=spec.get("interval"),
-        start=spec.get("start"),
-        end=spec.get("end"),
+        dataset=request.dataset,
+        markets=request.markets,
+        interval=request.interval,
+        start=request.start,
+        end=request.end,
     )
-    request = DatasetRequest(
-        dataset=spec["dataset"],
-        markets=markets,
-        start=spec.get("start"),
-        end=spec.get("end"),
-        interval=spec.get("interval"),
-    )
+    reasons = unavailable_reasons or {}
     checks, coverage, difference = evaluate_provider(
         provider_id=provider_id,
         capability=capability,
@@ -377,6 +308,7 @@ def _evaluate_one_shard(
         read=lambda _req, _f=frame: _f,
         samples=manifest,
         sample_frames=sample_frames,
+        unavailable_reason=reasons.get(request.dataset),
     )
     return list(checks), coverage, difference
 
@@ -398,6 +330,7 @@ def _evaluate_shards(
     provider_id: str,
     manifest: Any,
     sample_frames: dict[DatasetId, pl.DataFrame],
+    unavailable_reasons: dict[str, str] | None = None,
 ) -> _Comparison:
     """Run L1/L2/L3 per shard; return the accumulated checks/coverage/first diff."""
     acc = _Comparison(
@@ -414,7 +347,7 @@ def _evaluate_shards(
         if dataset in acc.captured and not frame.is_empty():
             acc.captured[dataset].append(frame)
         cap_checks, coverage, difference = _evaluate_one_shard(
-            shard, frame, provider_id, manifest, sample_frames
+            shard, frame, provider_id, manifest, sample_frames, unavailable_reasons
         )
         acc.checks.extend(cap_checks)
         acc.coverages.append(coverage)
@@ -478,6 +411,12 @@ def _compare_child(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _unavailable_reasons(payload: dict[str, Any]) -> dict[str, str]:
+    metadata = payload.get("metadata")
+    raw = metadata.get("unavailable_reasons") if isinstance(metadata, dict) else None
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
 def _compare_inside(
     payload: dict[str, Any],
     provider_id: str,
@@ -498,7 +437,14 @@ def _compare_inside(
     loaded, problem = _load_shards(payload["shards"])
     if problem is not None:
         return problem
-    acc = _evaluate_shards(payload["shards"], loaded, provider_id, manifest, sample_frames)
+    acc = _evaluate_shards(
+        payload["shards"],
+        loaded,
+        provider_id,
+        manifest,
+        sample_frames,
+        _unavailable_reasons(payload),
+    )
     _append_minute_check(acc.checks, acc.declared, acc.captured)
 
     from quantide.service.provider_service import _merge_coverage
@@ -568,6 +514,9 @@ def _report_payload(
     digest = hashlib.sha256(
         f"{provider_id}:{fingerprint}:{dt.datetime.now(dt.UTC).isoformat()}".encode()
     ).hexdigest()
+    from quantide.data.datasets.wind_tunnel import st_evidence_verified
+
+    st_verified = st_evidence_verified(checks)
     return {
         "status": "compared",
         "report": {
@@ -581,6 +530,7 @@ def _report_payload(
             "checks": [item.as_dict() for item in checks],
             "first_difference": first.as_dict() if first is not None else None,
             "generated_at": dt.datetime.now(dt.UTC).isoformat(),
+            "st_verified": st_verified,
         },
     }
 
@@ -590,33 +540,44 @@ def _report_payload(
 # ---------------------------------------------------------------------------
 
 
-def _plan_requests(metadata: dict[str, Any], work_dir: Path) -> list[dict[str, Any]]:
+def _plan_requests(
+    metadata: dict[str, Any],
+    work_dir: Path,
+    scope_payload: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """List every complete request the parent expects, with a portable target path.
 
     The parent — not the provider — decides the artefact names, so the compare
-    child only ever reads paths the parent allocated.  The window is part of the
-    identity, so two legal declarations over different windows get two keys.
+    child only ever reads paths the parent allocated.  The window and sample
+    assets are part of the identity, so two legal declarations over different
+    windows (or sample asset sets) get two keys.
     """
+    from quantide.data.datasets.ports import effective_capabilities
+
+    capabilities = [
+        capability
+        for entry in metadata.get("capabilities") or []
+        if (capability := _capability_from(entry)) is not None
+    ]
+    raw_reasons = metadata.get("unavailable_reasons")
+    reasons = raw_reasons if isinstance(raw_reasons, dict) else {}
+    capabilities = list(effective_capabilities(capabilities, reasons))
+    plan: list[dict[str, Any]] = []
+    for spec in _requests_from_scope(capabilities, scope_payload):
+        plan.append(
+            {
+                "key": request_key(spec),
+                "request": spec,
+                "path": str(work_dir / portable_filename(spec)),
+            }
+        )
+    return plan
+
+
+def _capability_from(entry: Any) -> Any:
     from quantide.data.datasets.discovery import capability_from_payload
 
-    plan: list[dict[str, Any]] = []
-    for entry in metadata.get("capabilities") or []:
-        capability = capability_from_payload(entry)
-        if capability is None:
-            continue
-        markets = tuple(sorted(capability.normalized_markets())) or (None,)
-        for market in markets:
-            spec = request_identity(
-                capability.dataset, market, capability.interval, capability.start, capability.end
-            )
-            plan.append(
-                {
-                    "key": request_key(spec),
-                    "request": spec,
-                    "path": str(work_dir / portable_filename(spec)),
-                }
-            )
-    return plan
+    return capability_from_payload(entry)
 
 
 def _verify_plan(plan: list[dict[str, Any]], produced: list[dict[str, Any]]) -> str | None:
@@ -641,7 +602,9 @@ def _verify_artifacts(plan: list[dict[str, Any]], produced: list[dict[str, Any]]
     total_rows = 0
     for planned in plan:
         got = by_key[planned["key"]]
-        if got.get("request") != planned["request"]:
+        if _canonical_request(dict(got.get("request") or {})) != _canonical_request(
+            planned["request"]
+        ):
             return f"产出请求元数据不匹配：{planned['key']}，不能记 PASS"
         if str(got.get("path")) != str(planned["path"]):
             return f"产出工件位置与父端分配不一致：{planned['key']}，不能记 PASS"
@@ -688,8 +651,9 @@ def _run_produce(
     memory_bytes: int | None,
     cancel: Any,
     boundary_record: str | None = None,
+    scope_payload: dict[str, Any] | None = None,
 ) -> IsolatedOutcome:
-    payload = {**_payload(provider, directory), "out_dir": out_dir}
+    payload = {**_payload(provider, directory), "out_dir": out_dir, "scope": scope_payload}
     if boundary_record:
         payload["boundary_record"] = boundary_record
     return _finish(
@@ -754,6 +718,10 @@ def run_provider_check(
     compare_record = (boundary_record or {}).get("compare")
     work_dir = Path(tempfile.mkdtemp(prefix="quantide-tunnel-"))
     try:
+        scoped = _run_scope(cancel)
+        if not scoped.ok:
+            return scoped
+        scope_payload = dict((scoped.value or {}).get("scope") or {})
         produced = _run_produce(
             provider,
             directory=directory,
@@ -762,11 +730,16 @@ def run_provider_check(
             memory_bytes=memory_bytes,
             cancel=cancel,
             boundary_record=produce_record,
+            scope_payload=scope_payload,
         )
         if not produced.ok:
             return produced
         return _finish_check(
-            dict(produced.value or {}), work_dir, cancel=cancel, compare_record=compare_record
+            dict(produced.value or {}),
+            work_dir,
+            cancel=cancel,
+            compare_record=compare_record,
+            scope_payload=scope_payload,
         )
     finally:
         import shutil
@@ -780,6 +753,7 @@ def _finish_check(
     *,
     cancel: Any,
     compare_record: str | None,
+    scope_payload: dict[str, Any] | None = None,
 ) -> IsolatedOutcome:
     """Verify the produced plan and run the compare child, or return a non-PASS."""
     metadata = dict(body.get("metadata") or {})
@@ -801,7 +775,7 @@ def _finish_check(
     if body.get("status") == "error":
         return IsolatedOutcome(SUCCEEDED, value=body)
 
-    plan = _plan_requests(metadata, work_dir)
+    plan = _plan_requests(metadata, work_dir, scope_payload)
     shards = list(body.get("shards") or [])
     problem = _verify_plan(plan, shards)
     if problem is not None:
@@ -883,6 +857,7 @@ def run_provider_sync(
     end: str | None = None,
     datasets: list[str] | None = None,
     markets: list[str] | None = None,
+    assets: list[str] | None = None,
     timeout: float = SYNC_TIMEOUT_SECONDS,
     memory_bytes: int | None = DEFAULT_MEMORY_BYTES,
     cancel: Any = None,
@@ -902,6 +877,7 @@ def run_provider_sync(
         "end": end,
         "datasets": list(datasets or []),
         "markets": list(markets or []),
+        "assets": list(assets or []),
     }
     return _finish(
         run_isolated(
@@ -935,18 +911,29 @@ def _bind_data_home(value: Any) -> str:
     return text
 
 
+def _prepare_sync_env(payload: dict[str, Any]) -> dict[str, Any] | None:
+    from quantide.data.datasets.discovery import provider_metadata
+
+    provider = _resolve_child_provider(payload["provider"], payload.get("directory"))
+    if provider is None:
+        return None
+    _apply_child_provider_env(payload, provider)
+    return missing_environment_error(provider, provider_metadata(provider).as_dict())
+
+
 def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
     """Import the provider, run the gated sync and return a plain plan.
 
-    The child performs the registration, current-fingerprint and enable-key
-    checks and does the actual reads/writes. The parent receives only the
-    serialised ``SyncPlan`` or a classified refusal; no provider object,
-    callable or module crosses the boundary.
+    The child verifies registration, current fingerprint and enable keys; the
+    parent receives only the serialised ``SyncPlan`` or a classified refusal.
     """
     from quantide.data.datasets.registry import ProviderRegistryError
     from quantide.service.provider_sync import SyncRefused, sync_provider
 
     _prepare_child(payload)
+    _mount_provider_private_site(payload["provider"])
+    if (blocked := _prepare_sync_env(payload)) is not None:
+        return blocked
     data_home = _bind_data_home(payload.get("data_home"))
     with isolated_cwd():
         try:
@@ -956,6 +943,7 @@ def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
                 end=payload.get("end"),
                 datasets=payload.get("datasets") or None,
                 markets=payload.get("markets") or None,
+                assets=payload.get("assets") or None,
                 directory=payload.get("directory"),
                 home=data_home or None,
             )

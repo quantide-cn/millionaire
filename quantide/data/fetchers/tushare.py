@@ -22,6 +22,7 @@ from quantide.data.fetchers.budget import (
     empty_source_message,
     fatal_for_batch,
 )
+from quantide.data.fetchers.tushare_history import canonical_history, check_adjustments
 from quantide.data.fetchers.tushare_quota import (
     RequestPacer,
     call_with_rate_limit_retry,
@@ -35,10 +36,13 @@ _TUSHARE_BUDGET = NoQuotaBudget("tushare")
 _PACER = RequestPacer()
 
 
-def _ensure_tushare_token() -> None:
+def _ensure_tushare_token() -> str:
     token = str(get_tushare_token() or "").strip()
-    if token:
-        ts.set_token(token)
+    if not token:
+        from quantide.data.datasets.errors import InvalidCredentialError
+
+        raise InvalidCredentialError("未配置 Tushare token")
+    return token
 
 
 def _record_failure(
@@ -144,6 +148,37 @@ class TushareDataFetcher:
     ) -> tuple[pd.DataFrame, ErrorRecord]:
         return fetch_index_weights(index_codes, snapshot_dates)
 
+    def fetch_minute_bars(
+        self,
+        asset: str,
+        start_date: datetime.date | None = None,
+        end_date: datetime.date | None = None,
+        period: str = "30",
+        count: int = 100000,
+        *,
+        token_snapshot: str | None = None,
+    ) -> tuple[pd.DataFrame, ErrorRecord]:
+        from quantide.data.fetchers.tushare_minute import fetch_tushare_minute_bars
+
+        return fetch_tushare_minute_bars(
+            asset,
+            start_date=start_date,
+            end_date=end_date,
+            period=period,
+            count=count,
+            token_snapshot=token_snapshot,
+        )
+
+    def fetch_trading_status(
+        self,
+        asset: str,
+        start_date: datetime.date,
+        end_date: datetime.date,
+    ) -> pd.DataFrame:
+        from quantide.data.fetchers.tushare_minute import fetch_tushare_trading_status
+
+        return fetch_tushare_trading_status(asset, start_date, end_date)
+
 
 def _fetch_by_dates(
     func_name: str, dates: Iterable[datetime.date] | datetime.date, **kwargs: Any
@@ -158,8 +193,7 @@ def _fetch_by_dates(
     Returns:
         数据和错误信息
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     func = getattr(pro, func_name)
 
     if isinstance(dates, datetime.date):
@@ -188,26 +222,27 @@ def _fetch_by_dates(
             continue
 
         if df is None or len(df) == 0:
-            all_data.append(df)
             _record_empty(errors, func_name, date)
         else:
             all_data.append(df)
 
-    if len(all_data) == 0:
-        return pd.DataFrame(), errors
+    return _combine_dates(all_data, fields, _rename_as), errors
 
-    result = pd.concat(all_data, ignore_index=True)
+
+def _combine_dates(
+    frames: list[pd.DataFrame], fields: str | None, rename: dict[str, str]
+) -> pd.DataFrame:
+    """Preserve the endpoint schema even when the vendor returned a columnless frame."""
+    columns = [name.strip() for name in fields.split(",")] if fields else list(rename)
+    result = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=columns)
     if fields:
-        columns = map(lambda x: x.strip(), fields.split(","))
         result = result[columns]
-
-    if len(_rename_as) != 0:
-        result = result.rename(columns=_rename_as)
+    result = result.rename(columns=rename)
+    if result.empty and "date" not in result:
+        return result
 
     result["date"] = pd.to_datetime(result["date"], format="%Y%m%d").astype("datetime64[ms]")
-    result = result.sort_values(by="date")
-
-    return result, errors
+    return result.sort_values(by="date")
 
 
 def fetch_calendar(epoch: datetime.date) -> pd.DataFrame:
@@ -218,8 +253,7 @@ def fetch_calendar(epoch: datetime.date) -> pd.DataFrame:
     """
     logger.info(f"获取从 {epoch} 起的交易日历")
 
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
 
     # 获取交易日历数据
     df = cast(
@@ -249,8 +283,7 @@ def fetch_fina_audit(start: datetime.date, end: datetime.date) -> pd.DataFrame |
     Returns:
         DataFrame: 包含审计意见等数据的DataFrame，如果无数据则返回None
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     all_data: list[pd.DataFrame] = []
 
     df = cast(pd.DataFrame | None, pro.daily_basic())
@@ -299,8 +332,7 @@ def fetch_dividend(start: datetime.date, end: datetime.date) -> pd.DataFrame:
     Returns:
         包含股息率等数据的DataFrame
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     cols = "ts_code,trade_date,dv_ttm,total_mv,turnover_rate,pe_ttm"
     dfs: list[pd.DataFrame] = []
     for dt in pd.bdate_range(start, end):
@@ -347,8 +379,7 @@ def fetch_daily_basic(
     in their original unit because the strategy only uses cross-sectional
     ranks.
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     fields = "ts_code,trade_date,total_mv,circ_mv"
 
     if isinstance(dates, datetime.date):
@@ -392,7 +423,8 @@ def fetch_daily_basic(
     result["date"] = pd.to_datetime(result["date"], format="%Y%m%d").dt.date
     result["total_mv"] = pd.to_numeric(result["total_mv"], errors="coerce")
     result["circ_mv"] = pd.to_numeric(result["circ_mv"], errors="coerce")
-    return result[["asset", "date", "total_mv", "circ_mv"]], errors
+    result = result[["asset", "date", "total_mv", "circ_mv"]]
+    return canonical_history(result, "daily_basic", errors), errors
 
 
 def fetch_stock_list() -> pd.DataFrame | None:
@@ -402,8 +434,7 @@ def fetch_stock_list() -> pd.DataFrame | None:
     Returns:
         pd.DataFrame: 股票列表数据
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     dfs: list[pd.DataFrame] = []
     for status in ("L", "D", "P"):
         df = cast(
@@ -446,7 +477,8 @@ def fetch_adjust_factor(
         "adj_factor": "adjust",
         "ts_code": "asset",
     }
-    return _fetch_by_dates("adj_factor", dates, rename_as=rename_as)
+    frame, errors = _fetch_by_dates("adj_factor", dates, rename_as=rename_as)
+    return canonical_history(frame, "adj_factor", errors), errors
 
 
 def fetch_bars(
@@ -470,7 +502,7 @@ def fetch_bars(
     df, errors = _fetch_by_dates("daily", dates, fields=fields, rename_as=rename_as)
     if "volume" in df.columns:
         df["volume"] = pd.to_numeric(df["volume"], errors="coerce").astype("float64")
-    return df, errors
+    return canonical_history(df, "daily", errors), errors
 
 
 def _empty_st_info_frame() -> pd.DataFrame:
@@ -518,7 +550,8 @@ def fetch_limit_price(
     df, errors = _fetch_by_dates("stk_limit", valid_dates, fields=fields, rename_as=rename_as)
     if df.empty:
         return df, errors
-    return df[["asset", "date", "up_limit", "down_limit"]], errors
+    df = df[["asset", "date", "up_limit", "down_limit"]]
+    return canonical_history(df, "stk_limit", errors), errors
 
 
 def fetch_st_info(
@@ -544,8 +577,7 @@ def fetch_st_info(
     if not valid_dates:
         return _empty_st_info_frame(), []
 
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
 
     all_data = []
     errors: ErrorRecord = []
@@ -571,7 +603,7 @@ def fetch_st_info(
         df["is_st"] = pd.Series([True] * len(df), dtype="boolean")
         df = df[["asset", "date", "is_st"]]
 
-    return df, errors
+    return canonical_history(df, "stock_st", errors), errors
 
 
 def fetch_bars_ext(
@@ -588,6 +620,8 @@ def fetch_bars_ext(
     Returns:
         tuple[pd.DataFrame, ErrorRecord]: 行情数据和错误信息
     """
+    if not isinstance(dates, datetime.date):
+        dates = list(dates)
     if phase_callback:
         phase_callback("bars")
     msg_hub.publish("fetch_data_progress", {"msg": "正在获取日线数据..."})
@@ -615,11 +649,6 @@ def fetch_bars_ext(
     errors.extend(errors4)
 
     if len(bars) == 0:
-        if isinstance(dates, Iterable):
-            _dates = dates
-        else:
-            _dates = [dates]
-
         # 构造一个空的 DataFrame，包含所有需要的列
         df = pd.DataFrame(
             {
@@ -646,7 +675,7 @@ def fetch_bars_ext(
 
     # 填充缺失值
     df["volume"] = pd.to_numeric(df["volume"], errors="coerce").astype("float64")
-    df["adjust"] = df["adjust"].fillna(1.0)  # 复权因子默认1
+    check_adjustments(df, errors)
     df["is_st"] = df["is_st"].fillna(False)  # ST默认False
     df["up_limit"] = df["up_limit"].fillna(0.0)  # 涨跌停价默认0
     df["down_limit"] = df["down_limit"].fillna(0.0)
@@ -656,7 +685,7 @@ def fetch_bars_ext(
 
 def get_sector_info() -> pd.DataFrame | None:
     """获取板块信息"""
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     df = pro.index_basic(
         market="SSE",
         publisher="SW",
@@ -668,7 +697,7 @@ def get_sector_info() -> pd.DataFrame | None:
 
 def get_industry_info() -> pd.DataFrame | None:
     """获取行业信息"""
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     df = pro.index_classify(src="SW")
     return cast(pd.DataFrame | None, df)
 
@@ -690,8 +719,7 @@ def fetch_index_bars(
     Returns:
         tuple[pd.DataFrame, ErrorRecord]: 行情数据与错误信息。
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     if isinstance(index_codes, str):
         index_codes = [index_codes]
 
@@ -803,8 +831,7 @@ def fetch_index_weights(
     Returns:
         tuple[pd.DataFrame, ErrorRecord]: 成分数据与错误信息。
     """
-    _ensure_tushare_token()
-    pro = ts.pro_api()
+    pro = ts.pro_api(token=_ensure_tushare_token())
     if isinstance(index_codes, str):
         index_codes = [index_codes]
 

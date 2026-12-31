@@ -51,7 +51,7 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5307": _nodes(
         f"{_D}/test_minute_daily_consistency.py",
-        "test_real_sample_v2_warns_only_on_000040_suspension_mismatch",
+        "test_explicit_suspension_mismatch_warns_and_real_sample_is_clean",
         "test_open_and_close_half_tick_tolerance_and_label_hint",
         "test_high_and_low_inclusion_flags_out_of_bounds_only",
         "test_volume_relative_tolerance_and_shares_unit_hint",
@@ -129,18 +129,42 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
     + _nodes(
         f"{_S}/test_strategy_engine_tunnel.py",
         "test_every_builtin_ml_strategy_passes_the_real_tunnel",
+    )
+    + _nodes(
+        f"{_S}/test_strategy_origin.py",
+        "test_exact_shipped_class_is_builtin",
+        "test_subclass_is_user_even_with_the_same_name",
     ),
     "AC-5317": _nodes(
         f"{_S}/test_strategy_wind_tunnel.py",
         "test_badge_is_stale_when_fingerprint_moves",
     )
-    + _nodes(f"{_S}/test_strategy_gate.py", "test_editing_one_bar_turns_the_pass_stale"),
+    + _nodes(f"{_S}/test_strategy_gate.py", "test_editing_one_bar_turns_the_pass_stale")
+    + _nodes(
+        f"{_S}/test_strategy_qualification.py",
+        "test_editing_external_factor_source_makes_qualification_stale",
+        "test_ordinary_run_parameters_do_not_move_qualification",
+    ),
     "AC-5318": _nodes(
         f"{_S}/test_strategy_wind_tunnel.py",
         "test_simulation_gate_blocks_every_non_pass",
     )
     + _nodes(
-        f"{_S}/test_strategy_gate.py", "test_deploy_to_paper_is_blocked_without_a_current_pass"
+        f"{_S}/test_strategy_gate.py",
+        "test_deploy_to_paper_uses_structural_qualification_not_run_pass",
+    )
+    + _nodes(
+        f"{_S}/test_strategy_qualification_wiring.py",
+        "test_require_implementation_qualified_blocks_fail",
+        "test_paper_gate_blocks_unqualified_implementation",
+    )
+    + _nodes(
+        f"{_S}/test_deploy_restart_contract.py",
+        "test_official_builtin_with_no_any_report_deploys",
+        "test_restart_passes_on_structural_identity_without_any_report",
+        "test_same_daily_close_config_is_accepted_by_both_deploy_and_restart",
+        "test_legal_config_passes_both_deploy_and_restart",
+        "test_restart_refuses_bad_or_empty_snapshot_identity",
     ),
     "AC-5319": _nodes(
         f"{_S}/test_ai_strategy_tools.py",

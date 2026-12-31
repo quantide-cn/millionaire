@@ -37,7 +37,7 @@ class AiBreakoutStrategy(BaseStrategy):
     DISPLAY_NAME = "AI 30 分钟动量"
     fill_mode = "next_open"
     REQUIRED_DATASETS = ("bars:30m",)
-    PARAMS: dict[str, Any] = {"symbols": ["000001.SZ"], "invest": 100_000}
+    PARAMS: dict[str, Any] = {"symbols": ["000001.SZ"], "initial_cash": 100_000}
 
     @staticmethod
     def default_config() -> dict[str, Any]:
@@ -165,8 +165,12 @@ def test_execute_tool_returns_a_structured_refusal(workbench):
     assert refused["code"] == "invalid_strategy_id"
 
 
-def test_wind_tunnel_runs_the_real_engine_for_a_workshop_strategy(workbench):
-    write_strategy_plugin({"strategy_id": "ai_breakout", "code": textwrap.dedent(_GOOD)})
+@pytest.mark.parametrize("missing", [False, True])
+def test_wind_tunnel_runs_the_real_engine_for_a_workshop_strategy(workbench, missing):
+    code = textwrap.dedent(_GOOD)
+    if missing:
+        code = code.replace('["000001.SZ"]', '["000001.SZ", "999999.SZ"]')
+    write_strategy_plugin({"strategy_id": "ai_breakout", "code": code})
 
     result = ai_strategy_tools.run_strategy_wind_tunnel({"strategy_id": "ai_breakout"})
 
@@ -176,6 +180,17 @@ def test_wind_tunnel_runs_the_real_engine_for_a_workshop_strategy(workbench):
     checks = {item["check_id"]: item["status"] for item in result["checks"]}
     assert set(checks) == {"S1.contract", "S2.smoke", "S3.future", "S4.account", "S5.determinism"}
     assert checks["S1.contract"] == "PASS"
+    assert checks["S2.smoke"] == "INCONCLUSIVE", result["diagnostics"]
+    smoke = next(item for item in result["diagnostics"] if item["code"] == "S2.smoke")
+    assert "零成交" in smoke["message"]
+    expected = {"orders": 0, "signals": 0, "trades": 0}
+    if missing:
+        assert "999999.SZ" in smoke["message"]
+        assert smoke["details"] == {**expected, "missing_assets": ["999999.SZ"]}
+    else:
+        assert smoke["details"] == expected
+    assert all(checks[key] == "PASS" for key in ("S3.future", "S4.account", "S5.determinism"))
+    assert "ModuleNotFoundError" not in str(result)
     assert result["paper_eligible"] is (result["status"] == "PASS")
 
 
@@ -204,5 +219,9 @@ def test_backtest_reports_the_badge_even_when_not_pass(workbench):
     assert result["badge_status"] in {"PASS", "FAIL", "INCONCLUSIVE"}
     assert result["badge"]
     assert result["backtest"]
+    assert result["backtest"]["initial_cash"] == 100_000
+    assert result["backtest"]["equity_curve"][0]["total"] == 100_000
+    assert result["backtest"]["start"] == result["start"]
+    assert result["backtest"]["end"] == result["end"]
     assert result["fingerprint"]
     assert result["paper_eligible"] is (result["badge_status"] == "PASS")

@@ -34,7 +34,7 @@ from quantide.config.paths import (
 )
 from quantide.config.settings import get_data_home
 from quantide.core.errors import BaseTradeError
-from quantide.core.runtime import RuntimeBootstrap
+from quantide.core.runtime import RuntimeBootstrap, RuntimeContext
 from quantide.data import init_data
 from quantide.data.schema_guard import StorageInspection, StorageState
 from quantide.data.sqlite import db
@@ -49,7 +49,7 @@ from quantide.service.health import HealthSnapshot, build_health_snapshot
 from quantide.service.lifecycle import application_lifespan, recover_interrupted_tasks
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
-from quantide.web.application import fast_app
+from quantide.web.application import RouteRegistrar, fast_app
 from quantide.web.auth.guard import AuthGuard
 from quantide.web.auth.manager import AuthManager
 from quantide.web.middleware import BrokerRegistryMiddleware, exception_handler
@@ -282,6 +282,11 @@ _WEB_SURFACES: tuple[tuple[str, str, str], ...] = (
     ("system_calendar_app", "quantide.web.pages.system.calendar", "system_calendar_app"),
     ("system_datasource_app", "quantide.web.pages.system.datasource", "system_datasource_app"),
     ("system_directories_app", "quantide.web.pages.system.directories", "system_directories_app"),
+    (
+        "system_factor_budget_app",
+        "quantide.web.pages.system.factor_budget",
+        "system_factor_budget_app",
+    ),
     ("system_gateway_app", "quantide.web.pages.system.gateway", "system_gateway_app"),
     ("system_jobs_app", "quantide.web.pages.system.jobs", "system_jobs_app"),
     ("system_market_app", "quantide.web.pages.system.market", "system_market_app"),
@@ -331,6 +336,7 @@ _WEB_SURFACES: tuple[tuple[str, str, str], ...] = (
     ("cancel_order_trade", "quantide.web.pages.trade_main", "cancel_order_trade"),
     ("place_order_trade", "quantide.web.pages.trade_main", "place_order_trade"),
     ("search_trade_assets", "quantide.web.pages.trade_main", "search_trade_assets"),
+    ("restart_paused_runtime", "quantide.web.pages.trade_main", "restart_paused_runtime"),
     ("set_active_account", "quantide.web.pages.trade_main", "set_active_account"),
     ("trade_asset_stats", "quantide.web.pages.trade_main", "trade_asset_stats"),
     ("trade_live_quote", "quantide.web.pages.trade_main", "trade_live_quote"),
@@ -381,6 +387,7 @@ def _mounted_page_apps() -> tuple[FastHTML, ...]:
         surfaces.system_calendar_app,
         surfaces.system_datasource_app,
         surfaces.system_directories_app,
+        surfaces.system_factor_budget_app,
         surfaces.system_gateway_app,
         surfaces.system_jobs_app,
         surfaces.system_market_app,
@@ -392,7 +399,7 @@ def _mounted_page_apps() -> tuple[FastHTML, ...]:
     )
 
 
-def _attach_runtime_to_app_states(runtime: RuntimeBootstrap) -> None:
+def _attach_runtime_to_app_states(runtime: RuntimeContext) -> None:
     """Attach the effective runtime to all mounted app states."""
     for mounted_app in _mounted_page_apps():
         mounted_app.state.runtime = runtime
@@ -749,22 +756,22 @@ def _create_app_impl(
             Mount("/api/v1/search", _SURFACES.search_router),
             Route(
                 "/data/calendar",
-                lambda req: RedirectResponse("/data/calendar/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/calendar/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/market",
-                lambda req: RedirectResponse("/data/market/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/market/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/stocks",
-                lambda req: RedirectResponse("/data/stocks/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/stocks/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/db",
-                lambda req: RedirectResponse("/data/db/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/db/"),
                 methods=["GET"],
             ),
             Mount("/data/calendar", _SURFACES.data_calendar_app),
@@ -783,7 +790,7 @@ def _create_app_impl(
             ),
             Route(
                 "/system/market",
-                lambda req: RedirectResponse("/system/market/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/system/market/"),
                 methods=["GET"],
             ),
             Mount("/system/calendar", _SURFACES.system_calendar_app),
@@ -825,6 +832,12 @@ def _create_app_impl(
                 methods=["GET"],
             ),
             Mount("/system/directories", _SURFACES.system_directories_app),
+            Route(
+                "/system/factor-budget",
+                lambda req: RedirectResponse("/system/factor-budget/", status_code=303),
+                methods=["GET"],
+            ),
+            Mount("/system/factor-budget", _SURFACES.system_factor_budget_app),
             Route(
                 "/system/ai",
                 lambda req: RedirectResponse("/system/ai/", status_code=303),
@@ -871,11 +884,18 @@ def _create_app_impl(
     _attach_root_app_to_app_states(app)
     _attach_runtime_to_app_states(runtime)
 
+    _register_trade_routes(rt)
+    return app
+
+
+def _register_trade_routes(rt: RouteRegistrar) -> None:
     @rt("/trade/set-active", methods=["POST"])
     async def trade_set_active(req: Request, session: SessionData) -> Any:
         return _SURFACES.set_active_account(req)
 
-    return app
+    @rt("/trade/restart-runtime", methods=["POST"])
+    async def trade_restart_runtime(req: Request) -> Any:
+        return await _SURFACES.restart_paused_runtime(req)
 
 
 __all__ = ["create_app"]

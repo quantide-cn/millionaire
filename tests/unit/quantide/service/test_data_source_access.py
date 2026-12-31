@@ -15,8 +15,12 @@ def test_required_history_checks_include_st_limits_and_pipeline_dependencies():
     report = access.check_tushare_access("secret", "2024-01-02", client=client)
     assert report["history_ready"]
     assert not report["realtime_ready"]
-    assert {row["endpoint"] for row in report["checks"]} == access.REQUIRED | {"rt_k", "rt_min"}
-    assert len(client.calls) == 11
+    assert {row["endpoint"] for row in report["checks"]} == access.REQUIRED | {
+        "stk_mins",
+        "rt_k",
+        "rt_min",
+    }
+    assert len(client.calls) == 12
     assert "secret" not in json.dumps(report)
     assert all(
         params.get("ts_code", "000001.SZ") in {"000001.SZ", "000300.SH"}
@@ -142,3 +146,107 @@ def test_baostock_access_failure_is_redacted(tmp_path, monkeypatch):
     report = access.ensure_access_report(state, force=True, fetcher=_BaoFetcher(fail=True))
     assert report["history_ready"] is False
     assert report["checks"][0]["status"] == "unavailable"
+
+
+def test_stk_mins_probe_rejects_trial_account_after_two_free_calls():
+    class _TrialClient(AccessClient):
+        def __init__(self):
+            super().__init__(minute=True)
+            self.minute_hits = 0
+
+        def query(self, endpoint, fields="", **params):
+            if endpoint == "stk_mins":
+                self.minute_hits += 1
+                if self.minute_hits > 2:
+                    raise RuntimeError("抱歉，您每天最多访问该接口2次")
+            return super().query(endpoint, fields=fields, **params)
+
+    class _FakeBao:
+        def fetch_minute_bars(self, asset, start, end, frequency="30"):
+            import pandas as pd
+
+            return pd.DataFrame([{"date": "2024-01-02 10:00:00", "close": 10.0}])
+
+    client = _TrialClient()
+    report = access.check_tushare_access(
+        "secret",
+        "2024-01-02",
+        client=client,
+        include_minute=True,
+        baostock_fetcher=_FakeBao(),
+    )
+    assert report["history_ready"] is True
+    assert report["minute_ready"] is False
+    assert report["minute_source"] == "baostock"
+    assert report["minute_fallback_ready"] is True
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "denied"
+    assert "20 次高频探测" in stk_row["message"]
+    assert client.minute_hits >= 3
+
+
+def test_stk_mins_probe_marks_exhausted_daily_trial_on_first_call_as_denied():
+    client = AccessClient(
+        failures={"stk_mins": RuntimeError("抱歉，您每天最多访问该接口2次")}
+    )
+    report = access.check_tushare_access("secret", "2024-01-02", client=client)
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "denied"
+    assert report["minute_ready"] is False
+    assert report["minute_source"] == "baostock"
+
+
+def test_stk_mins_probe_treats_frequency_limit_as_unusable_and_routes_baostock():
+    client = AccessClient(
+        failures={
+            "stk_mins": RuntimeError("抱歉，您访问接口(stk_mins)频率超限(1次/分钟)")
+        }
+    )
+    report = access.check_tushare_access("secret", "2024-01-02", client=client)
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "denied"
+    assert report["minute_ready"] is False
+    assert report["minute_source"] == "baostock"
+
+
+def test_stk_mins_rate_limited_report_still_routes_baostock(tmp_path, monkeypatch):
+    monkeypatch.setattr(access, "ensure_app_config_dir", lambda: tmp_path)
+    monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "tushare")
+    monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: "tok-rl")
+    (tmp_path / "data-source-check.json").write_text(
+        json.dumps(
+            {
+                "source": "tushare",
+                "checked_at": "2026-12-20T15:30:14+00:00",
+                "token_fingerprint": access.token_fingerprint("tok-rl"),
+                "checks": [{"endpoint": "stk_mins", "status": "rate_limited"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from quantide.data.fetchers.multi import resolve_active_stages
+
+    assert access.known_tushare_minute_denial("tok-rl") is True
+    assert resolve_active_stages()["minute_bars"] == ["baostock"]
+
+
+def test_stk_mins_probe_unknown_status_reports_tushare_unconfirmed():
+    client = AccessClient(failures={"stk_mins": TimeoutError("network timeout")})
+    report = access.check_tushare_access("secret", "2024-01-02", client=client)
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "unavailable"
+    assert report["minute_ready"] is False
+    assert report["minute_source"] == "tushare_unconfirmed"
+
+
+def test_stk_mins_probe_runs_full_20_burst_calls_for_paid_account():
+    client = AccessClient(minute=True)
+    report = access.check_tushare_access("secret", "2024-01-02", client=client)
+    stk_calls = [params for endpoint, params in client.calls if endpoint == "stk_mins"]
+    assert len(stk_calls) == access.STK_MINS_PROBE_CALLS == 20
+    assert len({params["end_date"] for params in stk_calls}) == 20
+    assert report["minute_ready"] is True
+    assert report["minute_source"] == "tushare"
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "ok"
+    assert "20/20" in stk_row["message"]

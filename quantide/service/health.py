@@ -1,7 +1,8 @@
 """Version-aware readiness snapshot for the public ``/api/health`` endpoint.
 
 The snapshot is captured once at application startup from the already accepted
-strict startup profile decision. Health requests only read this immutable
+strict startup profile decision and replaced on successful wizard bootstrap.
+Health requests only read this immutable
 in-memory snapshot: they never reopen SQLite, probe migration locks, create
 sidecars, run migrations or re-verify the profile.
 
@@ -51,6 +52,7 @@ class HealthSnapshot:
 
     def payload(self, *, pid: int, edition: str) -> dict[str, Any]:
         """Return the stable JSON payload without paths, secrets or profile ids."""
+        data_sync_ready, data_sync_blockers = _data_sync_status()
         if not self.runtime_ok:
             status = "degraded"
         elif not self.readiness:
@@ -63,6 +65,8 @@ class HealthSnapshot:
             "edition": edition,
             "readiness": self.readiness,
             "business_ready": self.business_ready,
+            "data_sync_ready": data_sync_ready,
+            "data_sync_blockers": data_sync_blockers,
             "version": dict(self.version),
             "migration": {
                 "state": self.migration_state,
@@ -91,6 +95,27 @@ def _pending_migrations(
         for migration in registry.migrations
         if migration.version > current_version
     )
+
+
+def _data_sync_status() -> tuple[bool, list[dict[str, str]]]:
+    """Expose unresolved daily-data gaps without leaking provider error text."""
+    try:
+        from quantide.service.data_gaps import DataGapStore
+
+        blockers = [
+            {
+                "dataset": record.dataset,
+                "start": record.start.isoformat(),
+                "end": record.end.isoformat(),
+                "asset": record.asset,
+                "reason_code": record.reason_code,
+            }
+            for record in DataGapStore().active()
+            if record.dataset == "daily_bars"
+        ]
+    except Exception:
+        return False, [{"dataset": "daily_bars", "reason_code": "status_unavailable"}]
+    return not blockers, blockers[:20]
 
 
 def _storage_versions(

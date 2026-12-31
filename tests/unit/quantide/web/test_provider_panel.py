@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from tests.support.provider_fixture import adapt_provider_source, all_caps
+
+from tests.support.provider_fixture import adapt_provider_source, all_caps
 from quantide.web.pages.provider_panel import (
     DATASET_ORDER,
     enable_from_form,
@@ -54,6 +57,7 @@ def test_panel_shows_another_owner():
     ("status", "label"),
     [
         ("PASS", "通过"),
+        ("ACCEPTED", "已接受轻微差异"),
         ("FAIL", "未通过"),
         ("INCONCLUSIVE", "证据不足"),
         ("STALE", "已过期"),
@@ -94,15 +98,70 @@ def test_panel_never_renders_a_token():
     assert "token" not in html.lower()
 
 
-def test_dataset_order_matches_the_contract():
-    assert DATASET_ORDER[:6] == (
+def test_panel_dataset_order_matches_the_contract():
+    assert DATASET_ORDER == (
         "calendar",
         "security_list",
         "bars:1d",
-        "st_status",
-        "limit_price",
         "adj_factor",
+        "limit_price",
+        "bars:30m",
+        "st_status",
     )
+
+
+def test_panel_offers_ghost_connect_or_switch_only_when_not_owned():
+    listing = _listing()
+    html = _html(provider_panel(listing))
+    assert "接入" in html
+    assert "/system/datasource/provider/connect" in html
+    assert "q-btn q-btn--sm q-btn--ghost" in html
+
+    switched = _listing(enabled={"st_status|SH|-": "other_st"})
+    html = _html(provider_panel(switched))
+    assert "切换" in html and "接入" in html
+
+    owned = _listing(
+        enabled={"st_status|SH|-": "good_st", "st_status|SZ|-": "good_st"}
+    )
+    assert "/system/datasource/provider/connect" not in _html(provider_panel(owned))
+
+    stale = _html(provider_panel(_listing("STALE")))
+    assert "/system/datasource/provider/connect" not in stale
+
+
+def test_connect_from_form_reuses_switch_service(monkeypatch):
+    from quantide.service import provider_switch
+    from quantide.web.pages.provider_panel import connect_from_form
+
+    monkeypatch.setattr(
+        provider_switch,
+        "connect_provider",
+        lambda provider_id: {
+            "status": "succeeded",
+            "enabled_keys": ["bars:1d|SH|1d"],
+            "factor_rebase": {"assets": [{"asset": "600000.SH", "multiplier": 2.0}]},
+            "sync_task": {"task_id": "task-9"},
+        },
+    )
+    monkeypatch.setattr(provider_switch, "clear_preview_cache", lambda: None)
+    message = connect_from_form("good_st")
+    assert "已接入 good_st" in message
+    assert "复权因子" in message and "task-9" in message
+
+    monkeypatch.setattr(
+        provider_switch,
+        "connect_provider",
+        lambda provider_id: {
+            "status": "failed",
+            "error": "缺少必需数据集 calendar",
+            "rolled_back": True,
+            "sync_task": None,
+        },
+    )
+    failed = connect_from_form("good_st")
+    assert failed.startswith("接入失败")
+    assert "缺少必需数据集 calendar" in failed and "已回滚" in failed
 
 
 def test_enable_from_form_rejects_unknown_provider(tmp_path, monkeypatch):
@@ -146,8 +205,11 @@ def _pass_record(tmp_path, provider_id="good_st"):
 
     provider_file = tmp_path / "providers" / f"{provider_id}.py"
     provider_file.parent.mkdir(parents=True, exist_ok=True)
-    provider_file.write_text(_PROVIDER.format(provider_id=provider_id), encoding="utf-8")
-    capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+    provider_file.write_text(
+        adapt_provider_source(_PROVIDER.format(provider_id=provider_id), provider_file.parent),
+        encoding="utf-8",
+    )
+    capabilities = all_caps(("SH",))
     source_hash = source_hash_for(provider_file)
     sample_digest = load_manifest().sample_digest
     record_check(
@@ -212,8 +274,11 @@ def test_enable_from_form_refuses_a_changed_sample_digest(tmp_path):
     try:
         provider_file = tmp_path / "providers" / "good_st.py"
         provider_file.parent.mkdir(parents=True, exist_ok=True)
-        provider_file.write_text(_PROVIDER.format(provider_id="good_st"), encoding="utf-8")
-        capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+        provider_file.write_text(
+            adapt_provider_source(_PROVIDER.format(provider_id="good_st"), provider_file.parent),
+            encoding="utf-8",
+        )
+        capabilities = all_caps(("SH",))
         source_hash = source_hash_for(provider_file)
         record_check(
             provider_id="good_st",

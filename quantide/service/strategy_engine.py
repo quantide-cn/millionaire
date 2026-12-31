@@ -43,6 +43,7 @@ from quantide.service.strategy_market import (
     coverage_bypassed,
     daily_sessions,
     minute_sessions,
+    missing_sample_assets,
     monthly_sessions,
     offline_market,
     perturb_market,
@@ -52,6 +53,7 @@ from quantide.service.strategy_market import (
     restrict_to_covered_assets,
     sample_root,
 )
+from quantide.service.strategy_sources import replay_source, restore_replay_source
 
 DEFAULT_TIMEOUT_SECONDS = 900.0
 DEFAULT_MEMORY_BYTES = 4 * 1024**3
@@ -75,6 +77,7 @@ class EngineRequest:
     market_source: str = "sample"
     #: The digest the materialised local market must still reproduce.
     expected_digest: str = ""
+    user_source: tuple[str, str] = ("", "")
 
     @property
     def start_date(self) -> dt.date:
@@ -95,6 +98,7 @@ class EngineRequest:
             "cutoff": self.cutoff,
             "market_source": self.market_source,
             "expected_digest": self.expected_digest,
+            "user_source": self.user_source,
         }
 
     def config(self) -> dict[str, Any]:
@@ -111,6 +115,7 @@ class BacktestEvidence:
     signals: tuple[dict[str, Any], ...] = ()
     oversold: tuple[dict[str, Any], ...] = ()
     error: str = ""
+    missing_assets: tuple[str, ...] = ()
 
     @property
     def trade_count(self) -> int:
@@ -181,6 +186,7 @@ class BacktestEvidence:
             "signals": list(self.signals),
             "oversold": list(self.oversold),
             "error": self.error,
+            "missing_assets": list(self.missing_assets),
         }
 
     @classmethod
@@ -191,6 +197,7 @@ class BacktestEvidence:
             signals=tuple(payload.get("signals") or ()),
             oversold=tuple(payload.get("oversold") or ()),
             error=str(payload.get("error") or ""),
+            missing_assets=tuple(payload.get("missing_assets") or ()),
         )
 
 
@@ -520,8 +527,11 @@ class RecordingBacktestBroker(BacktestBroker):
         close: float,
         tm: dt.datetime | None = None,
         shares: float | None = None,
+        liquidity: list[tuple[dt.datetime, float]] | None = None,
     ) -> Trade:
-        trade = super()._execute_trade(order, price, close, tm=tm, shares=shares)
+        trade = super()._execute_trade(
+            order, price, close, tm=tm, shares=shares, liquidity=liquidity
+        )
         self.fill_log.append(
             {
                 "tm": str(trade.tm),
@@ -618,6 +628,8 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
     try:
         _require_signed_market(request)
         market = market_for(request, scratch)
+        sample = request.market_source == "sample"
+        missing = missing_sample_assets(config, market[0]) if sample else ()
         if request.interval == "1M":
             _isolate_monthly_intents(scratch)
         db.init(":memory:")
@@ -635,6 +647,7 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
             trades=reduce_trades(db.trades_all(PORTFOLIO_ID)),
             signals=(*reduce_signals(outcome.decisions), *monthly_signals),
             oversold=outcome.sell_attempts,
+            missing_assets=missing,
         )
     finally:
         import shutil
@@ -682,7 +695,9 @@ def _replay_run(
 
 
 def _child(payload: dict[str, Any]) -> dict[str, Any]:
-    return run_backtest(EngineRequest(**payload)).as_dict()
+    request = EngineRequest(**payload)
+    restore_replay_source(request.strategy_class, request.user_source)
+    return run_backtest(request).as_dict()
 
 
 def execute(request: EngineRequest) -> BacktestEvidence:
@@ -773,6 +788,7 @@ class EngineBundle:
             "trades": evidence.trade_count,
             "orders": len(evidence.orders),
             "signals": len(evidence.signals),
+            "missing_assets": list(evidence.missing_assets),
         }
 
     def future(self, cutoff: dt.date | dt.datetime) -> dict[str, Any]:
@@ -891,6 +907,7 @@ def build_bundle(
     )
     request = EngineRequest(
         strategy_class=f"{strategy_class.__module__}.{strategy_class.__name__}",
+        user_source=replay_source(strategy_class),
         config_json=json.dumps(config or {}, sort_keys=True, default=str),
         start=window_start.isoformat(),
         end=window_end.isoformat(),
@@ -939,6 +956,7 @@ def build_local_bundle(
     write_local_market(frames, Path(directory))
     request = EngineRequest(
         strategy_class=f"{strategy_class.__module__}.{strategy_class.__name__}",
+        user_source=replay_source(strategy_class),
         config_json=json.dumps(config or {}, sort_keys=True, default=str),
         start=window_start.isoformat(),
         end=window_end.isoformat(),

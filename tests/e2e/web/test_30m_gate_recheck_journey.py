@@ -102,10 +102,7 @@ def _edit_minute_close(market_home: Path, delta: float) -> None:
     path = market_home / MINUTE_PART
     frame = pl.read_parquet(path)
     edited = frame.with_columns(
-        pl.when(
-            (pl.col("asset") == ASSET)
-            & (pl.col("date") == dt.datetime(2024, 1, 5, 14, 0))
-        )
+        pl.when((pl.col("asset") == ASSET) & (pl.col("date") == dt.datetime(2024, 1, 5, 14, 0)))
         .then(pl.col("close") + delta)
         .otherwise(pl.col("close"))
         .alias("close")
@@ -116,8 +113,15 @@ def _edit_minute_close(market_home: Path, delta: float) -> None:
 
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
-def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, capsys) -> None:
-    """Use the generated rule, real DB backtest, async HTTP recheck and deploy POST."""
+def test_real_30m_backtest_qualifies_once_then_deploys_across_legal_changes(
+    paper_session, capsys
+) -> None:
+    """A user strategy needs one structural S1–S5 PASS, then deploys across legal changes.
+
+    Deploy is not gated on an exact-run local PASS: once the implementation is
+    qualified, legal fee/range/principal changes and refreshed market data need no
+    re-check, while editing the strategy source or an external factor refuses.
+    """
     reset_gate_jobs()
     client = paper_session.client
     paper_accounts_before = _paper_account_count()
@@ -130,7 +134,7 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
         assert _paper_count_for(portfolio_id) == 0
         assert _paper_account_count() == paper_accounts_before
 
-        # A genuine finished DB backtest is not deployable before its own recheck.
+        # A user strategy with no structural PASS is not deployable yet.
         unverified = client.get(f"/strategy/backtest/{portfolio_id}/gate/status?format=json")
         assert unverified.status_code == 200
         assert unverified.json()["badge"] == "UNVERIFIED"
@@ -145,11 +149,15 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
 
         # Exercise the Web single-flight endpoint and let the real local replay
         # persist S1-S5 for the DB-created backtest's exact saved config.
+        choices = client.get(f"/strategy/{strategy_name}/verification")
+        check_url = f"/strategy/backtest/{portfolio_id}/gate/check?view=list"
+        assert f'hx-post="{check_url}"' in choices.text
         first = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
+            check_url,
             headers={"HX-Request": "true"},
         )
         assert first.status_code == 200
+        assert "gate/status?view=list" in first.text or "查看回测报告" in first.text
         second = client.post(
             f"/strategy/backtest/{portfolio_id}/gate/check",
             headers={"HX-Request": "true"},
@@ -158,6 +166,12 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
         gate = _wait_gate_job_done(client, portfolio_id)
         assert gate["job"]["status"] == "completed"
         assert gate["job"]["result_status"] == "PASS"
+        result = client.get(f"/strategy/backtest/{portfolio_id}/gate/status?view=list",
+                            headers={"HX-Request": "true"})
+        assert "查看回测报告" in result.text and 'hx-swap-oob="outerHTML"' in result.text
+        assert f'id="qualification-{strategy_name}"' in result.text
+        assert 'data-status="QUALIFIED"' in result.text
+        assert f'hx-get="/strategy/{strategy_name}/verification"' not in result.text
         assert gate["badge"] == "PASS"
         assert gate["paper_eligible"] is True
         report = load_report(
@@ -168,6 +182,7 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
         )
         assert report is not None
         assert str(report.get("data_hash") or "").startswith("local-30m:")
+        assert report["qualification_fingerprint"]
         checks = {item["check_id"]: item for item in report["checks"]}
         assert {item["status"] for item in checks.values()} == {"PASS"}
         assert checks["S2.smoke"]["details"]["trades"] > 0
@@ -177,9 +192,11 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
 
         report_page = client.get(report_url)
         assert report_page.status_code == 200
-        assert "PASS · 通过" in report_page.text
+        assert 'data-status="PASS"' in report_page.text
+        assert "可以转入仿真" in report_page.text
+        assert "PASS · 通过" not in report_page.text
 
-        # Changed execution config must be refused before the first deployment.
+        # A legal fee change does NOT require a re-check; it deploys.
         config_tamper = client.post(
             f"/strategy/backtest/{portfolio_id}/deploy/paper",
             data={
@@ -188,51 +205,10 @@ def test_real_30m_backtest_recheck_and_first_paper_deployment(paper_session, cap
             },
             follow_redirects=True,
         )
-        assert "转入仿真失败" in config_tamper.text
-        assert "配置" in config_tamper.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == paper_accounts_before
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-
-        # A changed closed slot invalidates that PASS; restore the isolated file
-        # only after proving the first deployment still has no side effects.
-        minute_path = paper_session.market_home / MINUTE_PART
-        original_minute = pl.read_parquet(minute_path)
-        _edit_minute_close(paper_session.market_home, 0.05)
-        market_tamper = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={"paper_principal": "1000000"},
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in market_tamper.text
-        assert "本地行情内容已变化" in market_tamper.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == paper_accounts_before
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-        original_minute.write_parquet(minute_path)
-
-        # The untouched, current PASS now allows the first real Dev Stub paper
-        # account; no prior deployment can satisfy the idempotency shortcut.
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-        promoted = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={"paper_principal": "1000000"},
-            follow_redirects=True,
-        )
-        assert promoted.status_code == 200
-        assert "已转入仿真" in promoted.text
+        assert "已转入仿真" in config_tamper.text
         assert _paper_count_for(portfolio_id) == 1
         assert _paper_account_count() == paper_accounts_before + 1
-
-        runtime = strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        )
+        runtime = strategy_runtime_manager.get_active_backtest_deployment(portfolio_id, "paper")
         assert runtime is not None
         assert runtime.interval == "30m"
         assert runtime.config["fill_mode"] == "next_open"

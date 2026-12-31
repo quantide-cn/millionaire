@@ -61,6 +61,7 @@ class StrategyDeclaration:
     source: str = ""
     source_hash: str = ""
     source_resolved: bool = True
+    internal_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,10 @@ class StrategyWindTunnelReport:
     #: The market signature the verdict was produced from; ``sample:`` evidence
     #: can never authorise a production market.
     data_hash: str = ""
+    #: Implementation qualification identity (strategy implementation + external
+    #: custom factor sources) this verdict was produced for.  Kept apart from the
+    #: run ``fingerprint`` so ordinary run parameters do not move qualification.
+    qualification_fingerprint: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +117,7 @@ class StrategyWindTunnelReport:
             "first_difference": self.first_difference,
             "generated_at": self.generated_at,
             "data_hash": self.data_hash,
+            "qualification_fingerprint": self.qualification_fingerprint,
         }
 
 
@@ -149,7 +155,7 @@ def check_declaration(declaration: StrategyDeclaration) -> StrategyCheck:
             check_id="S1.contract",
             required=True,
             status=Status.INCONCLUSIVE,
-            message="无法读取策略源码，指纹不可确定，需确认策略文件可读后重新检验",
+            message="无法读取策略源码，无法判断策略代码是否一致，需确认策略文件可读后重新验证",
         )
     return StrategyCheck(
         check_id="S1.contract",
@@ -197,8 +203,20 @@ def _smoke_check(inputs: TunnelInputs, start: dt.date, end: dt.date) -> Strategy
         return StrategyCheck("S2.smoke", True, Status.FAIL, str(outcome["error"]))
     if outcome.get("inconclusive"):
         return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, str(outcome["inconclusive"]))
-    if trades <= 0:
-        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, "样本区间零成交，无法判定")
+    missing = outcome.get("missing_assets")
+    if trades <= 0 or missing:
+        details = {key: outcome[key] for key in ("orders", "signals", "trades") if key in outcome}
+        message = (
+            "样本区间零成交，无法判定" if trades <= 0 else f"样本成交 {trades} 笔，验证证据不足"
+        )
+        if missing:
+            details["missing_assets"] = missing
+            names = "、".join(missing[:5])
+            message += (
+                f"。该区间的离线样本未完整覆盖 {names}（共 {len(missing)} 只）。"
+                "请使用覆盖所需标的的行情重新验证。"
+            )
+        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, message, details=details)
     return StrategyCheck("S2.smoke", True, Status.PASS, details={"trades": trades})
 
 
@@ -378,7 +396,31 @@ def evaluate_strategy(
         ),
         generated_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
         data_hash=scope.data_hash,
+        qualification_fingerprint=qualification_fingerprint_for(declaration, scope.feature_ids),
     )
+
+
+def qualification_fingerprint_for(
+    declaration: StrategyDeclaration, feature_ids: Iterable[str]
+) -> str:
+    """Return the implementation qualification identity for one checked run.
+
+    A verdict records both its run fingerprint and this narrower identity, so a
+    later parameter, date, capital or data change does not invalidate the
+    implementation's qualification.  An unreadable or unresolved factor source
+    yields an empty identity, which qualification treats as ``UNRESOLVED``.
+    """
+    from quantide.service.strategy_qualification import (
+        external_factor_identity,
+        qualification_fingerprint,
+    )
+
+    external, unresolved = external_factor_identity(
+        feature_ids, internal_features=declaration.internal_features
+    )
+    if unresolved:
+        return ""
+    return qualification_fingerprint(declaration, external_factors=external)
 
 
 def unverified_report(
@@ -425,8 +467,8 @@ def require_paper_eligible(strategy_id: str, badge: Status, *, hint: str = "") -
         return
     action = hint or "请先运行 millionaire strategy check"
     raise SimulationGateError(
-        f"{strategy_id} 的当前风洞状态为 {badge.value}（{badge_label(badge)}），"
-        f"只有当前指纹 PASS 可转入仿真。{action}"
+        f"策略「{strategy_id}」当前不能转入仿真（状态：{badge_label(badge)}，{badge.value}）。"
+        f"请先取得与当前策略匹配的验证通过结果（PASS）。{action}"
     )
 
 
@@ -446,7 +488,13 @@ def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
         source_hash = _framework_version()
     else:
         source_hash = _user_source_hash(strategy_class, resolved)
+    from quantide.service.strategy_origin import is_builtin_strategy
+
+    internal = getattr(strategy_class, "INTERNAL_FEATURES", ())
     return StrategyDeclaration(
+        internal_features=tuple(internal)
+        if internal and is_builtin_strategy(strategy_class)
+        else (),
         strategy_id=str(getattr(strategy_class, "STRATEGY_ID", "")),
         version=str(getattr(strategy_class, "VERSION", "")),
         display_name=str(getattr(strategy_class, "DISPLAY_NAME", "")),

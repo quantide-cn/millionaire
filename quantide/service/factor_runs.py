@@ -158,7 +158,7 @@ class FactorRunStore:
         return connection
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
+    def connection(self) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
         try:
             with connection:
@@ -167,7 +167,10 @@ class FactorRunStore:
             connection.close()
 
     def _initialize(self) -> None:
-        with self._connection() as connection:
+        from quantide.service.factor_tracking_store import initialize
+
+        with self.connection() as connection:
+            initialize(connection)
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS factor_runs (
@@ -306,7 +309,15 @@ class FactorRunStore:
         source_versions: dict[str, Any],
         budget: RunBudget,
         now: datetime.datetime | None = None,
+        force: bool = True,
     ) -> list[str]:
+        """Queue one tracking run.
+
+        ``force=True`` preserves an explicit recompute.  ``force=False`` is the
+        automatic/resume path: it never disturbs an active run over the same
+        factors at the same source revision, and the executor may skip factors
+        whose stored snapshot is already current.
+        """
         with self._fence():
             factors = tuple(sorted(set(factor_ids)))[: budget.max_factors]
             if not factors:
@@ -317,16 +328,24 @@ class FactorRunStore:
                     "lookback": lookback,
                     "profiles": {factor: profile_revisions.get(factor, 0) for factor in factors},
                     "sources": source_versions,
+                    "force": bool(force),
                 }
             )
             stamp = (now or market_now()).isoformat()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 active = connection.execute(
                     "SELECT run_id FROM factor_runs WHERE status IN (?, ?) AND idempotency_key = ?",
                     (*ACTIVE, key),
                 ).fetchone()
                 if active:
+                    connection.commit()
+                    return []
+                if not force and self._active_overlap(
+                    connection, factors, source_revision, lookback
+                ):
+                    # An automatic refresh must not cancel an explicit recompute
+                    # (or any other active run already covering these inputs).
                     connection.commit()
                     return []
                 self._supersede(
@@ -344,9 +363,41 @@ class FactorRunStore:
                     source_revision,
                     profile_revisions,
                     stamp,
+                    payload={"force": bool(force)},
                 )
                 connection.commit()
             return [run_id]
+
+    @staticmethod
+    def _active_overlap(
+        connection: sqlite3.Connection,
+        factors: tuple[str, ...],
+        source_revision: int,
+        lookback: str,
+    ) -> bool:
+        """Whether an explicit recompute already covers these inputs.
+
+        Automatic runs must not supersede a user-initiated recompute for the
+        same source revision; the explicit run keeps running and the caller
+        can retry its automatic follow-up later.
+        """
+        rows = connection.execute(
+            "SELECT factor_ids, lookback, source_revision, payload FROM factor_runs "
+            "WHERE status IN (?, ?) AND scope IN (?, ?)",
+            (*ACTIVE, "factor", "group"),
+        ).fetchall()
+        targets = set(factors)
+        for row in rows:
+            if row["lookback"] != lookback:
+                continue
+            if int(row["source_revision"]) < source_revision:
+                continue
+            payload = json.loads(row["payload"] or "{}")
+            if not bool(payload.get("force", True)):
+                continue
+            if targets.intersection(json.loads(row["factor_ids"])):
+                return True
+        return False
 
     def enqueue_task(
         self,
@@ -364,7 +415,7 @@ class FactorRunStore:
                 raise ValueError("task requires at least one factor")
             key = idempotency_key({"scope": scope, "factors": factors, "payload": payload})
             stamp = (now or market_now()).isoformat()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 existing = connection.execute(
                     "SELECT run_id FROM factor_runs WHERE idempotency_key = ? AND status IN (?, ?)",
@@ -388,21 +439,30 @@ class FactorRunStore:
             return run_id
 
     def set_result(self, run_id: str, result: dict[str, Any], *, owner: str) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             cursor = connection.execute(
-                "UPDATE factor_runs SET result = ? "
-                "WHERE run_id = ? AND owner = ? AND status = ? AND lease_until > ?",
+                "UPDATE factor_runs SET result = ? WHERE cancel_requested = 0 "
+                "AND run_id = ? AND owner = ? AND status = ? AND lease_until > ?",
                 (json.dumps(result, default=str), run_id, owner, RUNNING, time.time()),
             )
             connection.commit()
             return cursor.rowcount > 0
 
     def get(self, run_id: str) -> FactorRun | None:
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM factor_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
         return self._row(row) if row is not None else None
+
+    @staticmethod
+    def _settle_cancellations(connection: sqlite3.Connection, stamp: str, now: float) -> int:
+        """Resolve persisted cancellation before retrying or exhausting abandoned work."""
+        return connection.execute(
+            "UPDATE factor_runs SET status = ?, finished_at = ?, owner = '', lease_until = 0 "
+            "WHERE cancel_requested = 1 AND (status = ? OR (status = ? AND lease_until <= ?))",
+            (CANCELLED, stamp, PENDING, RUNNING, now),
+        ).rowcount
 
     def claim(
         self,
@@ -418,8 +478,9 @@ class FactorRunStore:
                 return None
             stamp = (now or market_now()).isoformat()
             now_seconds = time.time()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                self._settle_cancellations(connection, stamp, now_seconds)
                 connection.execute(
                     "UPDATE factor_runs SET status = ?, owner = '', lease_until = 0 "
                     "WHERE status = ? AND lease_until < ? AND attempt < ?",
@@ -479,17 +540,20 @@ class FactorRunStore:
         checkpoint: dict[str, Any],
         lease_seconds: float,
     ) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
+            now = time.time()
             cursor = connection.execute(
                 "UPDATE factor_runs SET phase = ?, checkpoint = ?, lease_until = ? "
-                "WHERE run_id = ? AND owner = ? AND status = ?",
+                "WHERE run_id = ? AND owner = ? AND status = ? "
+                "AND lease_until > ? AND cancel_requested = 0",
                 (
                     phase,
                     json.dumps(checkpoint, default=str),
-                    time.time() + lease_seconds,
+                    now + lease_seconds,
                     run_id,
                     owner,
                     RUNNING,
+                    now,
                 ),
             )
             connection.commit()
@@ -497,7 +561,7 @@ class FactorRunStore:
 
     def owns(self, run_id: str, owner: str) -> bool:
         """Return whether this owner still holds an uncancelled, unexpired lease."""
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT 1 FROM factor_runs WHERE run_id = ? AND owner = ? AND status = ? "
                 "AND lease_until > ? AND cancel_requested = 0",
@@ -506,11 +570,13 @@ class FactorRunStore:
         return row is not None
 
     def touch(self, run_id: str, owner: str, lease_seconds: float) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
+            now = time.time()
             cursor = connection.execute(
                 "UPDATE factor_runs SET lease_until = ? "
-                "WHERE run_id = ? AND owner = ? AND status = ?",
-                (time.time() + lease_seconds, run_id, owner, RUNNING),
+                "WHERE run_id = ? AND owner = ? AND status = ? "
+                "AND lease_until > ? AND cancel_requested = 0",
+                (now + lease_seconds, run_id, owner, RUNNING, now),
             )
             connection.commit()
             return cursor.rowcount > 0
@@ -518,11 +584,13 @@ class FactorRunStore:
     def finish(self, run_id: str, owner: str, status: str, error: str = "") -> bool:
         if status not in TERMINAL:
             raise ValueError("invalid terminal run status")
-        with self._connection() as connection:
+        with self.connection() as connection:
             cursor = connection.execute(
-                "UPDATE factor_runs SET status = ?, error = ?, finished_at = ? "
+                "UPDATE factor_runs SET status = CASE WHEN cancel_requested = 1 THEN ? ELSE ? END, "
+                "error = ?, finished_at = ? "
                 "WHERE run_id = ? AND owner = ? AND status = ? AND lease_until > ?",
                 (
+                    CANCELLED,
                     status,
                     error,
                     market_now().isoformat(),
@@ -538,34 +606,32 @@ class FactorRunStore:
     def release_owner(self, owner: str) -> int:
         with self._fence():
             """Fence a stopped worker and make its unfinished runs claimable again."""
-            with self._connection() as connection:
+            with self.connection() as connection:
                 cursor = connection.execute(
-                    "UPDATE factor_runs SET status = ?, owner = '', lease_until = 0, "
-                    "finished_at = '' WHERE owner = ? AND status = ?",
-                    (PENDING, owner, RUNNING),
+                    "UPDATE factor_runs SET status = CASE WHEN cancel_requested THEN ? ELSE ? END, "
+                    "owner = '', lease_until = 0, finished_at = CASE WHEN cancel_requested "
+                    "THEN ? ELSE '' END WHERE owner = ? AND status = ?",
+                    (CANCELLED, PENDING, market_now().isoformat(), owner, RUNNING),
                 )
                 connection.commit()
                 return cursor.rowcount
 
     def request_cancel(self, run_id: str) -> bool:
         with self._fence():
-            with self._connection() as connection:
-                pending = connection.execute(
-                    "UPDATE factor_runs SET status = ?, finished_at = ? "
-                    "WHERE run_id = ? AND status = ?",
-                    (CANCELLED, market_now().isoformat(), run_id, PENDING),
+            with self.connection() as connection:
+                requested = connection.execute(
+                    "UPDATE factor_runs SET cancel_requested = 1 "
+                    "WHERE run_id = ? AND status IN (?, ?)",
+                    (run_id, PENDING, RUNNING),
                 )
-                running = connection.execute(
-                    "UPDATE factor_runs SET cancel_requested = 1 WHERE run_id = ? AND status = ?",
-                    (run_id, RUNNING),
-                )
+                self._settle_cancellations(connection, market_now().isoformat(), time.time())
                 connection.commit()
-                return pending.rowcount + running.rowcount > 0
+                return requested.rowcount > 0
 
     def cancel_factors(self, factor_ids: Iterable[str]) -> list[str]:
         targets = set(factor_ids)
         cancelled: list[str] = []
-        with self._connection() as connection:
+        with self.connection() as connection:
             rows = connection.execute(
                 "SELECT run_id, factor_ids FROM factor_runs WHERE status IN (?, ?)",
                 ACTIVE,
@@ -577,7 +643,7 @@ class FactorRunStore:
         return cancelled
 
     def cancelled(self, run_id: str) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT cancel_requested FROM factor_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -585,14 +651,16 @@ class FactorRunStore:
 
     def recover(self) -> int:
         with self._fence():
-            with self._connection() as connection:
+            with self.connection() as connection:
+                now = time.time()
+                settled = self._settle_cancellations(connection, market_now().isoformat(), now)
                 cursor = connection.execute(
                     "UPDATE factor_runs SET status = ?, owner = '', lease_until = 0, "
                     "finished_at = '' WHERE status = ? AND lease_until < ?",
-                    (PENDING, RUNNING, time.time()),
+                    (PENDING, RUNNING, now),
                 )
                 connection.commit()
-                return cursor.rowcount
+                return settled + cursor.rowcount
 
     def list_runs(self, *, status: str | None = None, limit: int = 100) -> list[FactorRun]:
         query = "SELECT * FROM factor_runs"
@@ -602,7 +670,7 @@ class FactorRunStore:
             parameters = (status,)
         query += " ORDER BY created_at DESC LIMIT ?"
         parameters += (limit,)
-        with self._connection() as connection:
+        with self.connection() as connection:
             return [self._row(row) for row in connection.execute(query, parameters).fetchall()]
 
 
@@ -681,6 +749,9 @@ class FactorRunWorker:
         self.concurrency = max(1, concurrency)
         self.poll_seconds = poll_seconds
         self.owner = uuid.uuid4().hex
+        # A sibling can reclaim an expired run while its previous executor is
+        # still unwinding. Only one outstanding claim per owner is safe.
+        self._owners = [self.owner, *(uuid.uuid4().hex for _ in range(self.concurrency - 1))]
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -692,8 +763,10 @@ class FactorRunWorker:
                 return
             self._stop.clear()
             self._threads = [
-                threading.Thread(target=self._loop, daemon=True, name=f"factor-run-{index}")
-                for index in range(self.concurrency)
+                threading.Thread(
+                    target=self._loop, args=(owner,), daemon=True, name=f"factor-run-{index}"
+                )
+                for index, owner in enumerate(self._owners)
             ]
             for thread in self._threads:
                 thread.start()
@@ -713,16 +786,17 @@ class FactorRunWorker:
                 if thread.is_alive():
                     thread.join(timeout=min(0.05, remaining))
         try:
-            self.store.release_owner(self.owner)
+            for owner in self._owners:
+                self.store.release_owner(owner)
             self.store.recover()
         except (OSError, sqlite3.Error) as exc:
             logger.warning("因子运行队列停止清理失败: {}", exc)
 
-    def _loop(self) -> None:
+    def _loop(self, owner: str) -> None:
         while not self._stop.is_set():
             try:
                 run = self.store.claim(
-                    self.owner,
+                    owner,
                     budget=self.budget,
                     scopes=self.scopes,
                     stop=self._stop,
@@ -737,7 +811,7 @@ class FactorRunWorker:
                 self._stop.wait(self.poll_seconds)
                 continue
             if self._stop.is_set():
-                self.store.release_owner(self.owner)
+                self.store.release_owner(owner)
                 break
             self._execute(run)
 
@@ -746,7 +820,7 @@ class FactorRunWorker:
         # Register before any setup: a claim is already RUNNING in the store, so
         # ``stop()`` must be able to cancel it even during timer/heartbeat setup.
         with self._lock:
-            self._active[run.run_id] = cancel
+            self._active[run.owner] = cancel
             stopping = self._stop.is_set()
         if stopping:
             # ``stop()`` ran before this claim registered.  Mirror ``_loop``'s
@@ -762,7 +836,7 @@ class FactorRunWorker:
             args=(
                 self.store,
                 run.run_id,
-                self.owner,
+                run.owner,
                 self.budget,
                 cancel,
                 heartbeat_stop,
@@ -770,7 +844,7 @@ class FactorRunWorker:
             daemon=True,
         )
         heartbeat.start()
-        checkpoint = _checkpoint_writer(self.store, run.run_id, self.owner, self.budget, cancel)
+        checkpoint = _checkpoint_writer(self.store, run.run_id, run.owner, self.budget, cancel)
         try:
             status = (
                 CANCELLED
@@ -783,7 +857,7 @@ class FactorRunWorker:
             logger.exception("Factor tracking run failed: {}", run.run_id)
             status = FAILED
             try:
-                self.store.finish(run.run_id, self.owner, status, f"{type(exc).__name__}: {exc}")
+                self.store.finish(run.run_id, run.owner, status, f"{type(exc).__name__}: {exc}")
             except (OSError, sqlite3.Error) as finish_error:
                 logger.warning("因子运行队列结束记录失败: {}", finish_error)
             return
@@ -792,10 +866,10 @@ class FactorRunWorker:
             heartbeat_stop.set()
             heartbeat.join(timeout=2)
             with self._lock:
-                self._active.pop(run.run_id, None)
+                self._active.pop(run.owner, None)
         if self._stop.is_set() and status == SUCCEEDED:
             status = CANCELLED
         try:
-            self.store.finish(run.run_id, self.owner, status)
+            self.store.finish(run.run_id, run.owner, status)
         except (OSError, sqlite3.Error) as exc:
             logger.warning("因子运行队列结束记录失败: {}", exc)

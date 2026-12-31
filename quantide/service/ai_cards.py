@@ -29,9 +29,13 @@ def wind_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, An
         "风洞体检",
         factor_id=arguments.get("factor_id"),
         status_text=result.get("status"),
+        coverage=result.get("coverage") or {},
         first_difference=result.get("first_difference"),
         diagnostics=result.get("diagnostics") or [],
         budget_limited=bool(result.get("budget_limited")),
+        code=result.get("code"),
+        resource=result.get("resource"),
+        message=result.get("message"),
         orthogonality=result.get("orthogonality") or {},
     )
 
@@ -48,6 +52,8 @@ def study_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
         universe=result.get("universe"),
         data_cutoff=result.get("data_cutoff"),
         message=result.get("message"),
+        code=result.get("code"),
+        resource=result.get("resource"),
     )
 
 

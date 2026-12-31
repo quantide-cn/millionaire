@@ -223,6 +223,25 @@ def test_builtin_source_covers_a_default_installation(tmp_path):
     assert "builtin:tushare" in report.sources
 
 
+def test_missing_st_warns_without_blocking_readiness(tmp_path):
+    _seed_complete(tmp_path)
+    report = check_readiness(
+        required=("bars:1d",),
+        markets=("SH",),
+        start=START,
+        end=END,
+        home=tmp_path,
+        state=RegistryState(),
+        source="tushare",
+    )
+    assert report.ready, report.as_dict()
+    assert any(
+        "回测无法排除 ST，策略与实际投资行为可能不一致" in warning
+        for warning in report.warnings
+    )
+    assert report.as_dict()["warnings"] == list(report.warnings)
+
+
 def test_missing_local_data_is_reported_per_dataset(tmp_path):
     report = check_readiness(
         required=("bars:1d",),
@@ -564,11 +583,13 @@ def test_saved_registry_round_trips_for_readiness(tmp_path, monkeypatch):
     assert [gap.code for gap in report.gaps] == ["provider_missing"]
 
 
-def test_coverage_summary_reports_merged_daily_aux(tmp_path):
+def test_coverage_summary_reports_minimum_datasets(tmp_path):
     _write_daily(tmp_path, ("600000.SH",))
     summary = coverage_summary(tmp_path)
     assert summary["bars:1d"] is True
-    assert summary["st_status"] is False
+    # st_status/limit_price/adj_factor are optional compatibility datasets now,
+    # not part of the minimum coverage summary.
+    assert "st_status" not in summary
 
 
 def test_example_pool_has_thirty_shsz_names():
@@ -882,3 +903,27 @@ def test_corrupt_registry_ready_gate_raises_the_classified_dataset_error(tmp_pat
     assert excinfo.value.cli_diagnostic_code == "INSUFFICIENT_DATA"
     assert "provider_registry_corrupt" in str(excinfo.value)
     assert "registry.json" in str(excinfo.value)
+
+
+@pytest.mark.parametrize('dataset', ['bars:1d', 'limit_price', 'st_status', 'adj_factor'])
+def test_whole_market_coverage_begins_at_first_listing_not_first_download(tmp_path, dataset):
+    days = _window_weekdays()
+    _write_calendar(tmp_path, exchange=('SSE', 'BSE'))
+    root = tmp_path / 'data'
+    securities = pl.DataFrame({'asset': ['600000.SH', '920001.BJ'], 'list_date': [START, days[4]]})
+    securities.write_parquet(root / 'stock_list.parquet')
+    bars = root / 'bars/daily'
+    bars.mkdir(parents=True)
+    frame = pl.DataFrame({
+        'date': days + days[4:], 'asset': ['600000.SH'] * len(days) + ['920001.BJ'] * len(days[4:]),
+    }).with_columns(close=pl.lit(10.), adjust=pl.lit(1.), up_limit=pl.lit(11.), down_limit=pl.lit(9.), is_st=pl.lit(False))
+    frame.write_parquet(bars / 'part.parquet')
+    def gaps(end=END):
+        return local_coverage_gaps(dataset, home=tmp_path, markets=('SH', 'BJ'), start=START, end=end)
+    assert not gaps()
+    assert not gaps(days[3])
+    assert local_coverage_gaps(dataset, home=tmp_path, assets=('920001.BJ',), start=START, end=END)
+    frame.filter((pl.col('asset') != '920001.BJ') | (pl.col('date') != days[4])).write_parquet(bars / 'part.parquet')
+    assert [(x.code, x.market) for x in gaps()] == [('missing_window', 'BJ')]
+    securities.drop('list_date').write_parquet(root / 'stock_list.parquet')
+    assert [(x.code, x.market) for x in gaps(days[3])] == [('missing_market', 'BJ')]
