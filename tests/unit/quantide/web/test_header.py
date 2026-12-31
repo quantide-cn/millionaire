@@ -1,8 +1,34 @@
 """Header 组件测试。"""
 
+import re
+
 from fasthtml.common import to_xml
 
 from quantide.web.components.header import header_component
+
+
+def test_header_github_menu_links_to_public_repo_and_new_issue():
+    """GitHub 入口默认收起，两个操作均在新标签页打开，不由 HTMX 接管。"""
+    html = to_xml(header_component(logo="/static/logo.png", brand="millionaire", nav_items=[]))
+    button = next(
+        tag for tag in re.findall(r"<button [^>]+>", html) if 'id="github-menu-button"' in tag
+    )
+    assert 'aria-expanded="false"' in button
+    assert 'aria-controls="github-menu"' in button
+    for attr in ("title", "aria-label"):
+        assert f'{attr}="去 GitHub 给 millionaire 点 Star 或提交 Issue"' in button
+    assert '<uk-icon icon="github"' in html
+    assert re.search(r'id="github-menu"[^>]*\bhidden\b', html)
+    links = re.findall(r'<a [^>]*href="https://github.com/[^>]+>.*?</a>', html, re.S)
+    assert len(links) == 2
+    for link, path, label in zip(
+        links, ("", "/issues/new"), ("点 Star", "提交 Issue"), strict=True
+    ):
+        assert f'href="https://github.com/quantide-cn/millionaire{path}"' in link
+        assert label in link
+        assert 'target="_blank"' in link
+        assert 'rel="noopener noreferrer"' in link
+        assert 'hx-boost="false"' in link
 
 
 def test_header_alert_center_renders_badge_and_shortcuts():

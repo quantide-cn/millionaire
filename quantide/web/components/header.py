@@ -10,6 +10,12 @@ from monsterui.all import UkIcon
 
 from quantide.web.design_system import BRAND
 
+_GITHUB_REPO = "https://github.com/quantide-cn/millionaire"
+_ICON_BUTTON = (
+    "relative inline-flex h-10 w-10 items-center justify-center rounded-full "
+    "m-0 border-0 bg-gray-100 p-0 text-gray-600 transition hover:bg-gray-200 hover:text-gray-900"
+)
+
 
 def _normalize_nav_item(
     item: tuple[str, str] | Mapping[str, Any],
@@ -137,11 +143,7 @@ def _build_alert_button(
         Button(
             UkIcon("bell", cls="w-[18px] h-[18px]"),
             _build_unread_badge(unread_count),
-            cls=(
-                "relative inline-flex h-10 w-10 items-center justify-center rounded-full "
-                "bg-gray-100 text-gray-600 transition hover:bg-gray-200 "
-                "hover:text-gray-900"
-            ),
+            cls=_ICON_BUTTON,
             type="button",
             id="alert-center-button",
             onclick="toggleAlertCenter(event)",
@@ -292,6 +294,45 @@ def _menu_action(label: str, href: str, icon_name: str, attrs: dict[str, Any] | 
     )
 
 
+def _build_github_menu() -> Div:
+    """仅在用户选择操作后打开 GitHub，保留当前工作页面。"""
+    label = "去 GitHub 给 millionaire 点 Star 或提交 Issue"
+    external = {
+        "target": "_blank",
+        "rel": "noopener noreferrer",
+        "hx_boost": "false",
+        "onclick": "closeHeaderMenus()",
+    }
+    return Div(
+        Button(
+            UkIcon("github", size=20),
+            type="button",
+            id="github-menu-button",
+            title=label,
+            aria_label=label,
+            aria_controls="github-menu",
+            aria_expanded="false",
+            data_header_menu_button="true",
+            onclick="toggleHeaderMenu(event, 'github-menu')",
+            cls=_ICON_BUTTON,
+        ),
+        Div(
+            Div("quantide-cn / millionaire", cls="px-3 py-2 text-xs font-medium text-gray-500"),
+            _menu_action("去 GitHub 点 Star", _GITHUB_REPO, "star", external),
+            _menu_action("提交 Issue", f"{_GITHUB_REPO}/issues/new", "circle-dot", external),
+            id="github-menu",
+            data_header_menu="true",
+            cls=(
+                "quantide-surface fixed right-3 top-16 z-50 hidden w-56 rounded-xl "
+                "border border-gray-100 bg-white p-2 shadow-lg "
+                "sm:absolute sm:right-0 sm:top-[calc(100%+12px)]"
+            ),
+        ),
+        data_header_menu_wrap="true",
+        cls="relative inline-flex",
+    )
+
+
 def _build_user_menu(
     user: str | None, accounts: list[dict[str, Any]], active_account: dict[str, Any] | None
 ) -> Div:
@@ -316,7 +357,7 @@ def _build_user_menu(
                     cls="flex items-center gap-2",
                 ),
                 cls=(
-                    "flex items-center rounded-full p-1 text-left transition "
+                    "m-0 flex items-center rounded-full p-1 text-left transition "
                     "hover:bg-gray-100 focus:outline-none bg-transparent border-none "
                     "outline-none"
                 ),
@@ -395,8 +436,8 @@ def header_component(
             Div(
                 Div(
                     cls=(
-                        "h-10 w-10 rounded-xl bg-gray-50 bg-center bg-contain "
-                        "bg-no-repeat shadow-sm"
+                        "hidden min-[360px]:block h-10 w-10 rounded-xl bg-gray-50 "
+                        "bg-center bg-contain bg-no-repeat shadow-sm"
                     ),
                     style=f"background-image: url('{logo}')",
                     role="img",
@@ -411,13 +452,14 @@ def header_component(
                     *_build_nav_links(nav_items, active_title),
                     cls="hidden items-center self-stretch lg:flex",
                 ),
+                _build_github_menu(),
                 _build_alert_button(
                     unread_count, risk_summary, recent_risk_events, runtime_summary
                 ),
                 _build_user_menu(user, accounts, active_account),
-                cls="flex items-center gap-3",
+                cls="flex items-center gap-1 sm:gap-3",
             ),
-            cls="mx-auto flex h-full max-w-[1280px] items-center gap-4 px-5",
+            cls="mx-auto flex h-full max-w-[1280px] items-center gap-1 px-2 sm:gap-4 sm:px-5",
         ),
         Div(
             Div(
@@ -483,23 +525,25 @@ def _header_script() -> Script:
         "n.setAttribute('aria-expanded','false');}}function "
         "toggleUserMenu(event){if(event){event.stopPropagation();}const "
         "dropdown=document.getElementById('user-dropdown');if(!dropdown){return;}setA"
-        "lertCenter(false);setUserMenu(dropdown.classList.contains('hidden'));}functi"
-        "on setAlertCenter(open){const button=document.getElementById('alert-center-b"
+        "lertCenter(false);closeHeaderMenus();setUserMenu(dropdown.classList.contains('hidden'));}"
+        "function setAlertCenter(open){const button=document.getElementById('alert-center-b"
         "utton');const popover=document.getElementById('alert-center-popover');if(!bu"
         "tton||!popover){return;}if(open){popover.classList.remove('hidden');button.s"
         "etAttribute('aria-expanded','true');}else{popover.classList.add('hidden');bu"
         "tton.setAttribute('aria-expanded','false');}}function "
         "toggleAlertCenter(event){if(event){event.preventDefault();event.stopPropagat"
         "ion();}const popover=document.getElementById('alert-center-popover');if(!pop"
-        "over){return;}setUserMenu(false);setAlertCenter(popover.classList.contains('"
-        "hidden'));}function closeHeaderMenus(){document.querySelectorAll('[data-head"
+        "over){return;}setUserMenu(false);closeHeaderMenus();"
+        "setAlertCenter(popover.classList.contains('hidden'));}"
+        "function closeHeaderMenus(){document.querySelectorAll('[data-head"
         "er-menu]').forEach(function(menu){menu.classList.add('hidden');});document.q"
         "uerySelectorAll('[data-header-menu-button]').forEach(function(button){button"
         ".setAttribute('aria-expanded','false');});}function "
         "toggleHeaderMenu(event,id){if(event){event.preventDefault();event.stopPropag"
         "ation();}const menu=document.getElementById(id);if(!menu){return;}const "
-        "opening=menu.classList.contains('hidden');closeHeaderMenus();if(opening){men"
-        "u.classList.remove('hidden');const button=document.getElementById(id+'-butto"
+        "opening=menu.classList.contains('hidden');setAlertCenter(false);setUserMenu(false);"
+        "closeHeaderMenus();if(opening){menu.classList.remove('hidden');"
+        "const button=document.getElementById(id+'-butto"
         "n');if(button){button.setAttribute('aria-expanded','true');}}}document.addEv"
         "entListener('click',function(event){const "
         "menu=document.getElementById('user-menu');if(menu&&!menu.contains(event.targ"
@@ -510,9 +554,11 @@ def _header_script() -> Script:
         "menu=wrap.querySelector('[data-header-menu]');const "
         "button=wrap.querySelector('[data-header-menu-button]');if(menu){menu.classLi"
         "st.add('hidden');}if(button){button.setAttribute('aria-expanded','false');}}"
-        "});});document.addEventListener('keydown',function(event){if(event.key==='Es"
-        "cape'){setUserMenu(false);setAlertCenter(false);closeHeaderMenus();}});funct"
-        "ion showGlobalResetPasswordModal(event){if(event){event.preventDefault(); "
+        "});});document.addEventListener('keydown',function(event){if(event.key==='Escape'){"
+        "const wrap=event.target.closest?.('[data-header-menu-wrap]');"
+        "wrap?.querySelector('[data-header-menu-button][aria-expanded=true]')?.focus();"
+        "setUserMenu(false);setAlertCenter(false);closeHeaderMenus();}});"
+        "function showGlobalResetPasswordModal(event){if(event){event.preventDefault(); "
         "event.stopPropagation();} setUserMenu(false); htmx.ajax('GET', "
         "'/auth/modal/reset-password', {target: '#global-reset-password-modal-contain"
         "er'});}function showGatewayRequiredModal(event){if(event){event.preventDefau"
