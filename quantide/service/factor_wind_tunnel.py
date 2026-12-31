@@ -487,6 +487,14 @@ def _inconclusive_calendar_result(factor_id: str, message: str) -> WindTunnelRes
     )
 
 
+def _coverage(raw: pl.DataFrame, date_col: str) -> dict[str, Any]:
+    """Measure actual trading dates, including partial or non-contiguous panels."""
+    days = raw[date_col].cast(pl.Date).drop_nulls().unique().sort()
+    if not len(days):
+        return {}
+    return {"start": days[0].isoformat(), "end": days[-1].isoformat(), "days": len(days)}
+
+
 def _execute_wind_request(request: _WindRequest) -> WindTunnelResult:
     try:
         raw, resolved_plugin, bar_interval, date_col, source_daily = _wind_inputs(
@@ -521,6 +529,7 @@ def _execute_wind_request(request: _WindRequest) -> WindTunnelResult:
         report=report,
         orthogonality=orthogonality,
         metadata={
+            "coverage": _coverage(raw, date_col),
             "cutoffs": [value.isoformat() for value in resolved_cutoffs],
             "price_adjustment": str(getattr(resolved_plugin, "price_adjustment", "hfq") or "hfq"),
             "orthogonality_provenance": (

@@ -31,8 +31,34 @@ def _wait_for_local_tray():
     raise TimeoutError("Tray instance did not register in the current Windows session")
 
 
+def _verify_installer_launch():
+    """Check the installer-created tray before any test helper can start one."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenEventW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # Inno may use the original desktop, not this runner's Windows session.
+    name = f"Global\\Millionaire.{SERVICE_NAME}.quit"
+    deadline = time.monotonic() + 20
+    seen = False
+    while time.monotonic() < deadline:
+        handle = kernel.OpenEventW(0x100000, False, name)
+        if handle:
+            kernel.CloseHandle(handle)
+            if seen:
+                return
+            seen = True
+            time.sleep(1)
+        elif seen:
+            raise RuntimeError("Installer tray quit during startup")
+        else:
+            time.sleep(0.1)
+    raise TimeoutError("Installer did not launch the tray after service activation")
+
+
 def verify_tray():
     """Drive the installed NotifyIcon menu and assert independent service lifetime."""
+    _verify_installer_launch()
     root = install_root()
     executable = root / "MillionaireTray.exe"
     startup = Path(os.environ["PROGRAMDATA"]) / (
@@ -60,5 +86,10 @@ def verify_tray():
     after = legacy_health()
     assert before["pid"] == after["pid"], "Quitting the tray restarted the service"
     evidence = json.loads(report.read_text(encoding="utf-8"))
-    evidence.update(login_shortcut=True, single_instance=True, service_pid_unchanged_on_quit=True)
+    evidence.update(
+        installer_launched_tray=True,
+        login_shortcut=True,
+        single_instance=True,
+        service_pid_unchanged_on_quit=True,
+    )
     return evidence

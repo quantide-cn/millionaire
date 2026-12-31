@@ -49,7 +49,22 @@ PREDEFINED_JOBS: dict[str, dict[str, Any]] = {
 
 HIDDEN_JOB_IDS = frozenset({"market_snapshot"})
 LEGACY_JOB_NAMES = {"每日数据维护": "行情数据维护", "日终快照": "资产快照"}
+
+
+def minute30_status(*, running: bool = False, done: bool = False) -> tuple[bool, str]:
+    """Describe the saved preference, including a one-off manual download."""
+    from quantide.service.minute30_plan import saved_minute_sync_fields
+
+    if not saved_minute_sync_fields().include_minute:
+        if running:
+            return False, "正在手动同步沪深 30 分钟线。未开启自动下载。"
+        if done:
+            return False, "已完成手动下载。未开启自动下载。"
+        return False, "未开启自动下载。可点击「立即同步」单次下载沪深 30 分钟线。"
+    return True, MINUTE30_TOOLTIP
+
+
 MINUTE30_TOOLTIP = (
-    "初始化完成后自动在后台补齐全部沪深股票最近一年的 30 分钟线，"
+    "初始化完成后自动在后台补齐全部沪深股票最近一年的数据，"
     "如中途中断可在此继续；日常更新由「行情数据维护」负责。"
 )

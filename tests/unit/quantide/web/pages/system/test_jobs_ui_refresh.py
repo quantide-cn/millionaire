@@ -235,3 +235,25 @@ def test_minute_connection_failure_is_visible_without_raw_vendor_error(oneoff_ta
     html = to_xml(jobs_mod._build_detail_panel("minute30"))
     assert "BaoStock 网络连接失败" in html and "自动重试" in html
     assert "private" not in html
+
+
+def test_qmt_minute_opt_out_does_not_promise_automatic_download(db, status, monkeypatch):
+    from types import SimpleNamespace
+
+    from quantide.service.init_wizard import init_wizard
+
+    monkeypatch.setattr(
+        init_wizard, "get_state", lambda **kw: SimpleNamespace(minute30_mode="none")
+    )
+    status["minute30_running"] = False
+    monkeypatch.setattr(jobs_mod, "minute_running", lambda: False)
+    page = to_xml(jobs_mod._minute_row((False, None)))
+    assert "未开启自动下载" in page and "立即同步" in page
+    assert "自动在后台补齐" not in page
+    job = jobs_mod._get_job_status("minute30")
+    assert "未开启自动下载" in job["description"]
+    assert not job["enabled"]
+    done = to_xml(jobs_mod._minute_row((True, None)))
+    assert "立即同步" not in done
+    status["minute30_running"] = True
+    assert "正在手动同步" in to_xml(jobs_mod._minute_row())

@@ -59,8 +59,8 @@ from quantide.web.pages.system._auth import require_admin
 from quantide.web.pages.system.job_definitions import (
     HIDDEN_JOB_IDS,
     LEGACY_JOB_NAMES,
-    MINUTE30_TOOLTIP,
     PREDEFINED_JOBS,
+    minute30_status,
 )
 from quantide.web.pages.system.minute_jobs import latest_minute_task, minute_result, minute_running
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
@@ -477,13 +477,16 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
     if job_id == "minute30":
         task = latest_minute_task() or {}
         task_status = str(task.get("status") or "")
+        enabled, description = minute30_status(
+            running=task_status in {"pending", "running"}, done=task_status == "done"
+        )
         return {
             "id": job_id,
             "name": "沪深 30 分钟线",
-            "cron": "后台任务",
-            "description": MINUTE30_TOOLTIP,
-            "tooltip": MINUTE30_TOOLTIP,
-            "enabled": True,
+            "cron": "后台任务" if enabled else "仅手动",
+            "description": description,
+            "tooltip": description,
+            "enabled": enabled,
             "running": task_status in {"pending", "running"},
             "has_scheduler_job": False,
             "next_run": None,
@@ -657,7 +660,9 @@ def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None)
     """Render the all-market 30-minute row: running, completed or clickable sync."""
     from quantide.web.pages import wizard_state
 
-    if wizard_state._sync_status.get("minute30_running") or minute_running():
+    running = bool(wizard_state._sync_status.get("minute30_running") or minute_running())
+    done = False
+    if running:
         action: Any = _sync_running_button("沪深 30 分钟线", "同步中：沪深 30 分钟线")
     else:
         done, finished_at = _minute30_completion() if completion is None else completion
@@ -666,13 +671,14 @@ def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None)
             if done
             else _sync_button("minute30", "沪深 30 分钟线")
         )
+    _, description = minute30_status(running=running, done=done)
     return Tr(
         Td(
-            Span("沪深 30 分钟线", title=MINUTE30_TOOLTIP, cls="cursor-help"),
+            Span("沪深 30 分钟线", title=description, cls="cursor-help"),
             cls="px-4 py-3 text-sm font-medium",
         ),
         Td(
-            "初始化完成后自动在后台补齐全部沪深股票最近一年的数据；如中途中断可在此继续。",
+            description,
             colspan=4,
             cls="px-4 py-3 text-sm text-gray-500",
         ),

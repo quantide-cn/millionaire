@@ -1,7 +1,8 @@
 """Version-aware readiness snapshot for the public ``/api/health`` endpoint.
 
 The snapshot is captured once at application startup from the already accepted
-strict startup profile decision. Health requests only read this immutable
+strict startup profile decision and replaced on successful wizard bootstrap.
+Health requests only read this immutable
 in-memory snapshot: they never reopen SQLite, probe migration locks, create
 sidecars, run migrations or re-verify the profile.
 

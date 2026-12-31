@@ -22,6 +22,7 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from quantide.config.features import supports_live_trading
 from quantide.config.realtime_source import configure_realtime_source
 from quantide.config.tencent_trial import configure_trial
+from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.data.models.app_state import AppState
 from quantide.service.ai_assistant import (
     config_from_form,
@@ -264,13 +265,16 @@ async def get(request: Request) -> FT | RedirectResponse | HTMLResponse:
     completed_setup = _is_completed_setup(state, initialized=is_init)
     _set_reconfigure_mode(force)
 
+    session = getattr(request, "scope", {}).get("session")
+    if not completed_setup and isinstance(session, dict):
+        session["initializing"] = True
+
+    if wizard_state._sync_status.get("is_running"):
+        return InitWizardPage(step=WIZARD_FINAL_STEP, form_data=state.to_dict(), syncing=True)
+
     if completed_setup:
         form_data = {**state.to_dict(), "init_step": 1}
         return InitWizardPage(step=1, form_data=form_data)
-
-    session = getattr(request, "scope", {}).get("session")
-    if isinstance(session, dict):
-        session["initializing"] = True
 
     if not force:
         _reset_abandoned_first_install_sources()

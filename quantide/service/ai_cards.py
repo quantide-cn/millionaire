@@ -29,6 +29,7 @@ def wind_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, An
         "风洞体检",
         factor_id=arguments.get("factor_id"),
         status_text=result.get("status"),
+        coverage=result.get("coverage") or {},
         first_difference=result.get("first_difference"),
         diagnostics=result.get("diagnostics") or [],
         budget_limited=bool(result.get("budget_limited")),

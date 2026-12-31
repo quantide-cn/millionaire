@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from starlette.applications import Starlette
+
+from quantide.service.health import HealthSnapshot
 
 
 def bootstrap_runtime_for_initialized_app(app: Starlette, *, catch_up: bool = True) -> bool:
@@ -33,7 +37,11 @@ def bootstrap_runtime_for_initialized_app(app: Starlette, *, catch_up: bool = Tr
         root_app.state.runtime = runtime
         root_app.state.strategy_runtime_manager = strategy_runtime_manager
         _attach_runtime_to_app_states(runtime)
-    return start_runtime_services(root_app, catch_up=catch_up)
+    ready = start_runtime_services(root_app, catch_up=catch_up)
+    health = getattr(root_app.state, "health", None)
+    if ready and isinstance(health, HealthSnapshot) and health.readiness:
+        root_app.state.health = replace(health, business_ready=True)
+    return ready
 
 
 __all__ = ["bootstrap_runtime_for_initialized_app"]

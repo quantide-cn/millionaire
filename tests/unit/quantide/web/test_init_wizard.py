@@ -1358,3 +1358,42 @@ async def test_handle_step_get_does_not_persist_step(monkeypatch):
     assert 'id="wizard-header-region"' in str(response)
     assert fake_wizard.updated_step is None
     assert fake_wizard.state.init_step == WIZARD_FINAL_STEP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconfiguring", [False, True])
+async def test_qmt_reload_resumes_active_sync_without_resetting_realtime(monkeypatch, reconfiguring):
+    from fasthtml.common import to_xml
+
+    fake = FakeInitWizard()
+    fake.state.init_step = WIZARD_FINAL_STEP
+    fake.state.init_completed = reconfiguring
+    for mod in (init_wizard_page, wizard_layout):
+        monkeypatch.setattr(mod, "init_wizard", fake)
+    monkeypatch.setattr(init_wizard_page, "configure_trial", lambda *_: pytest.fail("lost trial"))
+    monkeypatch.setattr(
+        init_wizard_page, "configure_realtime_source", lambda *_: pytest.fail("lost source")
+    )
+    monkeypatch.setitem(wizard_state._sync_status, "is_running", True)
+    session = {}
+    request = FakePageRequest({"force": str(reconfiguring)}, scope={"session": session})
+    page = to_xml(await init_wizard_page.get(request))
+    assert ("initializing" in session) is not reconfiguring
+    assert 'id="sync-progress-bar"' in page
+    assert 'id="wizard-main-container"' in page
+    assert fake.state.init_step == WIZARD_FINAL_STEP and not fake.initialization_starts
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_qmt_health_changes_only_when_runtime_starts(monkeypatch, ok):
+    from quantide.service.health import HealthSnapshot
+    from quantide.web.pages.wizard_runtime import bootstrap_runtime_for_initialized_app
+
+    initial = HealthSnapshot({}, "CURRENT", (), True, True, True, False)
+    root = SimpleNamespace(state=SimpleNamespace(health=initial, runtime=object()))
+    child = SimpleNamespace(state=SimpleNamespace(root_app=root))
+    monkeypatch.setattr("quantide.service.lifecycle.start_runtime_services", lambda *a, **kw: ok)
+    assert bootstrap_runtime_for_initialized_app(child) is ok
+    assert root.state.health.business_ready is ok
+    assert initial.business_ready is False
+    assert root.state.health.readiness

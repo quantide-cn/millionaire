@@ -30,6 +30,7 @@ from quantide.service.ai_chat_client import (
 from quantide.service.ai_chat_client import (
     _await_request as _await_request,
 )
+from quantide.service.ai_factor_summary import attach_study, verified_summary, wind_only
 from quantide.service.ai_factor_tools import AIToolError, execute_tool
 from quantide.service.ai_progress import (
     MODEL_BUDGET_STOP,
@@ -236,6 +237,8 @@ class _RoundState:
 
 
 def _finish_state(state: _RoundState, status: str, content: str) -> dict[str, Any]:
+    if status == "completed" and state.profile.kind == "factor":
+        content = verified_summary(state.cards) or content
     return _finish(
         state.session_id,
         status,
@@ -279,13 +282,17 @@ def session_phase(session_id: str) -> str:
         return _PHASE.get(session_id, "思考中") if is_session_running(session_id) else ""
 
 
-def _auto_study(state: _RoundState, factor_id: str) -> None:
+def _auto_study(state: _RoundState, wind: dict[str, Any]) -> None:
     tool = state.profile.followup_tool
+    if not tool or state.ic_done or state.used_steps >= state.config.max_tool_steps:
+        return
+    factor_id = state.active_factor_id
     result = _working(state, tool, {"factor_id": factor_id, "lookback": "1y"})
     if not _round_is_current(state.session_id, state.round_token):
         return
     state.used_steps += 1
     state.ic_done = True
+    attach_study(state.messages[-1], wind, result)
     state.cards.append(state.profile.card(tool, result, {"factor_id": factor_id}))
     _record_tool(state, result)
 
@@ -395,16 +402,6 @@ def _needs_missing_env(state: _RoundState, result: dict[str, Any]) -> bool:
     }
 
 
-def _maybe_auto_study(state: _RoundState) -> None:
-    """Run the profile's follow-up tool once while the per-round tool budget lasts."""
-    if (
-        state.profile.followup_tool
-        and not state.ic_done
-        and state.used_steps < state.config.max_tool_steps
-    ):
-        _auto_study(state, state.active_factor_id)
-
-
 def _wind_followup(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -423,7 +420,9 @@ def _wind_followup(
         return _fail_state(state, _invalid_wind_message(result))
     state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
     if result.get("status") == "PASS":
-        _maybe_auto_study(state)
+        if wind_only(state.profile.kind, state.cards[0].get("request", ""), arguments):
+            return _finish_state(state, "completed", verified_summary(state.cards, stopped=True))
+        _auto_study(state, result)
         return None
     if state.profile.kind == "strategy" and result["status"] == "INCONCLUSIVE":
         reason = next(

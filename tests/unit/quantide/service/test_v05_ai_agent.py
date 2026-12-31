@@ -1236,3 +1236,54 @@ def test_chat_client_unreachable_hint_detects_nested_errno_65() -> None:
     with pytest.raises(AIClientError) as exc3:
         remote.chat([{"role": "user", "content": "hi"}])
     assert "本地网络" not in str(exc3.value)
+
+
+@pytest.mark.parametrize("only", [True, False])
+def test_qmt_verified_factor_scope_and_summary(db, monkeypatch, only):
+    session_id = create_session("五日收益")["session_id"]
+    calls = []
+    requests = []
+
+    def execute(name, args, cancel):
+        calls.append(name)
+        if name == "run_factor_wind_tunnel":
+            return {
+                "ok": True,
+                "factor_id": "ret5",
+                "status": "PASS",
+                "coverage": {"start": "2025-12-01", "end": "2026-12-29", "days": 263},
+            }
+        assert name == "run_factor_ic_study"
+        return {
+            "ok": True,
+            "study_id": "test-study",
+            "results": [{"holding_days": 1, "rank_ic": {"mean": 0.023}}],
+        }
+
+    def handler(req):
+        requests.append(json.loads(req.content)["messages"])
+        if len(requests) == 1:
+            return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ret5"})])
+        return _tool_response([], "未做 IC，风洞用 242 个交易日。")
+
+    monkeypatch.setattr(ai_agent, "_execute", execute)
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(
+            session_id,
+            "请运行因子风洞，给出真实结果，到此为止，不做策略。"
+            if only
+            else "帮我检验五日收益因子",
+            _config(),
+        )
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "completed"
+    assert calls == ["run_factor_wind_tunnel"] + ([] if only else ["run_factor_ic_study"])
+    assert "263" in result["content"] and "2025-12-01" in result["content"]
+    assert "242" not in result["content"]
+    if only:
+        assert len(requests) == 1
+    else:
+        assert "IC 研究已完成" in result["content"]
+        assert "test-study" in json.dumps(requests[-1])
