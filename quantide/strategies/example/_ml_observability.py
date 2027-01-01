@@ -19,6 +19,8 @@ import polars as pl
 
 from quantide.strategies.example._ml_labels import _authoritative_exit_dates
 
+DEFAULT_TRAIN_WINDOW = 120
+
 
 def _as_date(value: Any) -> datetime.date | None:
     """Coerce a Polars date scalar (or datetime) into a plain ``date``."""
@@ -68,7 +70,7 @@ def training_provenance(
 
 def fit_training_frame(
     hist_df: pl.DataFrame,
-    train_window: int = 45,
+    train_window: int = DEFAULT_TRAIN_WINDOW,
     horizon: int = 3,
     use_lightgbm: bool = True,
     feature_cols: list[str] | None = None,
@@ -102,7 +104,7 @@ def fit_training_frame(
 
 def fit_ml_model_with_provenance(
     hist_df: pl.DataFrame,
-    train_window: int = 45,
+    train_window: int = DEFAULT_TRAIN_WINDOW,
     horizon: int = 3,
     use_lightgbm: bool = True,
     feature_cols: list[str] | None = None,
@@ -244,6 +246,7 @@ def remember_full_ranking(strategy: Any, scored_df: pl.DataFrame) -> None:
 
 
 __all__ = [
+    "DEFAULT_TRAIN_WINDOW",
     "PROVENANCE_KEYS",
     "build_full_ranking",
     "clear_last_provenance",

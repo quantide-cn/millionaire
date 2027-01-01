@@ -3,11 +3,11 @@
 from typing import Any
 
 from quantide.data.datasets.schema import SCHEMAS
-from quantide.service.ai_quote_selection import replacement_request
+from quantide.service.ai_quote_selection import TRIAL_PERIODS, replacement_request
 
 REALTIME_GUIDANCE = """你说的是**实时行情**。历史数据插件不能为仿真账户提供实时报价。
 
-30 天期限只适用于 millionaire 内置演示。接替演示不需要修改试用期。
+90 天期限只适用于 millionaire 内置演示。接替演示不需要修改试用期。
 
 请新建**实时行情源会话**，可以直接说“演示到期后我还想继续跑仿真，帮我找个替代方案”。
 不必指定供应商，也不要发送密钥。
@@ -27,7 +27,7 @@ def realtime_request(messages: list[dict[str, Any]]) -> bool:
             for x in ("历史", "日线", "bars:", "30分钟线", "交易日历", "证券列表", "csv", *SCHEMAS)
         ):
             return False
-        if "腾讯" in text and any(x in text for x in ("30天", "试用", "演示", "到期", "30日后")):
+        if "腾讯" in text and any(x in text for x in (*TRIAL_PERIODS, "试用", "演示", "到期")):
             return True
         if any(
             x in text
@@ -59,7 +59,7 @@ def no_comparable_rows(kind: str, result: dict[str, Any]) -> bool:
 def provider_contract() -> str:
     """Derive names, keys and dtypes from the same declarations as the checker."""
     lines = [
-        "先区分历史数据集和实时行情。内置 30 天演示、盘中快照和仿真报价走实时扩展，",
+        "先区分历史数据集和实时行情。内置 90 天演示、盘中快照和仿真报价走实时扩展，",
         "不能用历史 Provider 代替，也不能延长试用。仅实时需求不调用工具，说明",
         "转到实时行情源会话；混合需求拆开做。内部接口只允许用 ports、schema、errors。",
         "禁止用占位代码、主动抛异常或导入时请求网络来探查接口。先用文档和已给列名实现，",

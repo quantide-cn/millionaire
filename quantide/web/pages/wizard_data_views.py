@@ -152,7 +152,7 @@ def RealtimeSetup() -> Any:
     notice = P(DAMAGED_CHOICE_MESSAGE, cls="mb-4 text-sm text-red-600") if damaged else None
     demo = (
         "出于演示本软件功能之目的，本软件提供内置演示行情，覆盖全部 A 股和主要指数，"
-        "约每 30 秒刷新一轮，仅在交易时段运行，首次启用后 30 天内可用，到期后需要自己接入行情。"
+        "约每 30 秒刷新一轮，仅在交易时段运行，首次启用后 90 天内可用，到期后需要自己接入行情。"
     )
     intro = (
         "您的 Tushare 账号不包含实时行情权限。" + demo
@@ -200,7 +200,7 @@ def HistoryConfirmation(state: Any) -> Any:
     }
     realtime = {
         "tushare": "Tushare 实时快照（每分钟更新）",
-        "tencent": "内置演示行情（全部 A 股和主要指数，30 天内可用）",
+        "tencent": "内置演示行情（全部 A 股和主要指数，90 天内可用）",
         "extension": "自定义实时行情扩展",
         "workshop": "AI 工坊实时行情源",
         "none": "暂不启用，仅研究回测",

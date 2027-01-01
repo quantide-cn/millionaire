@@ -37,12 +37,17 @@ def _tool_response(calls: list[tuple[str, dict[str, Any]]]) -> httpx.Response:
         for index, (name, arguments) in enumerate(calls, 1)
     ]
     return httpx.Response(
-        200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}]}
+        200,
+        json={
+            "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}]
+        },
     )
 
 
 def _text_response(text: str) -> httpx.Response:
-    return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": text}}]})
+    return httpx.Response(
+        200, json={"choices": [{"message": {"role": "assistant", "content": text}}]}
+    )
 
 
 def _config(**overrides: Any) -> AIAssistantConfig:
@@ -70,7 +75,9 @@ class _Scripted:
         self.script = script
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    def __call__(self, name: str, arguments: dict[str, Any], cancel=None, **_kwargs) -> dict[str, Any]:
+    def __call__(
+        self, name: str, arguments: dict[str, Any], cancel=None, **_kwargs
+    ) -> dict[str, Any]:
         self.calls.append((name, arguments))
         return self.script[min(len(self.calls) - 1, len(self.script) - 1)]
 
@@ -192,7 +199,12 @@ def test_provider_repairs_at_most_three_rounds_then_stops(studio_db, monkeypatch
                 "source_hash": "hash1",
                 "smoke_check": {"passed": True},
             },
-            {"ok": False, "status": "FAIL", "provider_id": "ai_st", "first_difference": {"field": "volume"}},
+            {
+                "ok": False,
+                "status": "FAIL",
+                "provider_id": "ai_st",
+                "first_difference": {"field": "volume"},
+            },
         ]
     )
     monkeypatch.setattr(ai_agent, "_execute", executor)
@@ -303,9 +315,9 @@ def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkey
 def test_strategy_round_explains_missing_sample_without_rewriting(studio_db, monkeypatch):
     session_id = _session("strategy")
     message = "该区间的离线样本未完整覆盖 999999.SZ。"
-    executor = _Scripted([
-        {"status": "INCONCLUSIVE", "diagnostics": [{"code": "S2.smoke", "message": message}]}
-    ])
+    executor = _Scripted(
+        [{"status": "INCONCLUSIVE", "diagnostics": [{"code": "S2.smoke", "message": message}]}]
+    )
     monkeypatch.setattr(ai_agent, "_execute", executor)
     response = _tool_response([("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})])
     register_transport(session_id, httpx.MockTransport(lambda request: response))
@@ -385,8 +397,8 @@ def test_cancel_stops_a_provider_round_before_the_next_tool(studio_db, monkeypat
 
 
 def test_tencent_demo_request_is_not_a_history_plugin(studio_db, monkeypatch):
-    from quantide.service.ai_studio_store import append_message
     from quantide.data.datasets.schema import SCHEMAS
+    from quantide.service.ai_studio_store import append_message
 
     session_id = _session("data_provider")
     executor = _Scripted([{"ok": True}])
@@ -395,15 +407,15 @@ def test_tencent_demo_request_is_not_a_history_plugin(studio_db, monkeypatch):
         ai_agent.AIChatClient, "chat", lambda *a, **kw: pytest.fail("model request")
     )
     for prompt in [
+        "现在使用的腾讯数据源会在90天后关闭，请复制成为自己的数据源",
+        "腾讯数据源三个月后还可以用吗？",
         "现在使用的腾讯数据源会在30天后关闭，请复制成为自己的数据源",
         "这是 millionaire 的限制，腾讯数据源只是试用，服务仍然有效",
         "请根据上一次风洞失败的 first_difference 和诊断，继续修复当前因子",
     ]:
         result = run_agent_round(session_id, prompt, _config())
         assert result["status"] == "completed"
-        assert (
-            "实时行情源会话" in result["content"] and "对照历史日线" in result["content"]
-        )
+        assert "实时行情源会话" in result["content"] and "对照历史日线" in result["content"]
     assert not executor.calls and not list((studio_db / "providers").glob("*.py"))
     append_message(session_id, "user", "改为接入本地历史日线 CSV")
     from quantide.service.ai_provider_context import realtime_request
@@ -599,20 +611,27 @@ def test_append_repair_cards_tolerates_result_without_diagnostics():
 
 
 def test_legacy_strategy_retries_resolve_original_stem(studio_db, monkeypatch):
-    from quantide.service.ai_studio_store import append_message, update_session
     from quantide.service.ai_round_context import round_messages
+    from quantide.service.ai_studio_store import append_message, update_session
+
     key = _session("strategy")
     stem = "weekly_dual_ma_strategy_v3"
     name = "WeeklyDualMaStrategyV3"
-    monkeypatch.setattr("quantide.config.settings.get_strategy_dir",lambda:str(studio_db))
+    monkeypatch.setattr("quantide.config.settings.get_strategy_dir", lambda: str(studio_db))
     (studio_db / f"{stem}.py").write_text("# original-version", encoding="utf-8")
-    append_message(key,"assistant","failed",step_cards=[
-        {"stage":"generate","strategy_id":stem,"smoke_check":{"class_name":name}},
-        {"stage":"wind_tunnel","strategy_id":name,"status_text":"FAIL"}])
-    update_session(key,status="failed",active_factor_id=name)
-    system = round_messages(key,"继续")[0]["content"]
+    append_message(
+        key,
+        "assistant",
+        "failed",
+        step_cards=[
+            {"stage": "generate", "strategy_id": stem, "smoke_check": {"class_name": name}},
+            {"stage": "wind_tunnel", "strategy_id": name, "status_text": "FAIL"},
+        ],
+    )
+    update_session(key, status="failed", active_factor_id=name)
+    system = round_messages(key, "继续")[0]["content"]
     assert "original-version" in system and stem in system
-    assert PROFILES["strategy"].active_id({"strategy_id":name},{"strategy_id":stem}) == stem
+    assert PROFILES["strategy"].active_id({"strategy_id": name}, {"strategy_id": stem}) == stem
 
 
 def test_provider_minor_difference_summarizes_without_consuming_repair_rounds(

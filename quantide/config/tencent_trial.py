@@ -1,11 +1,11 @@
-"""One opt-in, non-renewable 30-day demonstration window for Tencent data."""
+"""One opt-in, non-renewable 90-day demonstration window for Tencent data."""
 
 import datetime
 from dataclasses import dataclass
 
 from quantide.data.sqlite import db
 
-TRIAL_DAYS = 30
+TRIAL_DAYS = 90
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tencent_trial (
     id INTEGER PRIMARY KEY CHECK (id=1),
@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS tencent_trial (
 
 @dataclass(frozen=True)
 class TrialStatus:
-    """Persisted opt-in and immutable deadline, expressed in UTC."""
+    """Persisted opt-in and deadline based on the first activation, in UTC."""
 
     enabled: bool = False
     first_enabled_at: str = ""
@@ -49,9 +49,20 @@ def trial_status(now: datetime.datetime | None = None) -> TrialStatus:
     ).fetchone()
     if row is None:
         return TrialStatus()
-    enabled, first, deadline, expired = row
-    expired = bool(expired) or _utc(now) >= datetime.datetime.fromisoformat(deadline)
-    if expired and enabled:
+    enabled, first, deadline, was_expired = row
+    start = datetime.datetime.fromisoformat(first)
+    end = datetime.datetime.fromisoformat(deadline)
+    expired = bool(was_expired) or _utc(now) >= end
+    # Convert an unexpired v1.0 trial once, including a temporarily disabled trial.
+    # Never reopen an expired subscription or change the user's opt-in.
+    if not expired and end == start + datetime.timedelta(days=30):
+        deadline = (start + datetime.timedelta(days=TRIAL_DAYS)).isoformat()
+        with connection:
+            connection.execute(
+                "UPDATE tencent_trial SET expires_at=? WHERE id=1 AND expired=0",
+                (deadline,),
+            )
+    if expired and (enabled or not was_expired):
         with connection:
             connection.execute("UPDATE tencent_trial SET enabled=0, expired=1 WHERE id=1")
     return TrialStatus(bool(enabled) and not expired, first, deadline, expired)
@@ -81,4 +92,4 @@ def configure_trial(enabled: bool, now: datetime.datetime | None = None) -> Tria
 def require_tencent_access() -> None:
     """Gate every HTTP request; environment flags never bypass the deadline."""
     if not trial_status().enabled:
-        raise PermissionError("腾讯行情默认关闭或演示期已结束；可在初始化向导启用一次 30 天演示")
+        raise PermissionError("腾讯行情默认关闭或演示期已结束；可在初始化向导启用一次 90 天演示")

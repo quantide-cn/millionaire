@@ -49,7 +49,7 @@ from quantide.web.pages.wizard_state import (
 
 def Step1_Welcome() -> Any:
     """步骤1：欢迎页"""
-    gateway_text = "配置实时行情数据源，按需选择一次 30 天演示"
+    gateway_text = "配置实时行情数据源，按需选择一次 90 天演示"
     data_text = "配置数据源并检查账号权限；确认全部配置后再开始下载。"
     ai_text = "配置 AI 助手的大模型提供商（可跳过）。"
     return Div(

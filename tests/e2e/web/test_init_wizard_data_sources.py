@@ -25,8 +25,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _configure(session):
-    return _next_step(session.client, 6, 5, epoch="2024-01-01", data_source="tushare",
-                      tushare_token="not-a-real-token", history_years="1")
+    return _next_step(
+        session.client,
+        6,
+        5,
+        epoch="2024-01-01",
+        data_source="tushare",
+        tushare_token="not-a-real-token",
+        history_years="1",
+    )
 
 
 def _step(response):
@@ -34,9 +41,10 @@ def _step(response):
 
 
 def test_no_realtime_account_sees_optional_demo_then_explicit_download_confirmation():
-    with init_wizard_e2e_session() as session, patch(
-        "quantide.web.pages.init_wizard.start_wizard_sync"
-    ) as download:
+    with (
+        init_wizard_e2e_session() as session,
+        patch("quantide.web.pages.init_wizard.start_wizard_sync") as download,
+    ):
         _advance_to_runtime_step(session.client, session.market_home)
         response = _configure(session)
         assert _step(response) == "6"
@@ -45,8 +53,11 @@ def test_no_realtime_account_sees_optional_demo_then_explicit_download_confirmat
         assert "MarketDataHub" not in response.text
         assert "仿真行情" not in response.text
         assert "覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，仅在交易时段运行" in response.text
-        assert "首次启用后 30 天内可用，到期后需要自己接入行情。" in response.text
-        assert "启用内置演示行情（覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，首次启用 30 天后自动关闭）" in response.text
+        assert "首次启用后 90 天内可用，到期后需要自己接入行情。" in response.text
+        assert (
+            "启用内置演示行情（覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，首次启用 90 天后自动关闭）"
+            in response.text
+        )
         assert "勾选不代表取得腾讯或交易所的数据授权。到期后需要自己接入行情。" in response.text
         assert "暂不启用，仅研究回测（仿真功能将不可用）" in response.text
         assert "自定义实时行情扩展" not in response.text
@@ -62,15 +73,21 @@ def test_no_realtime_account_sees_optional_demo_then_explicit_download_confirmat
 
 
 def test_supported_realtime_account_sees_preselected_tushare_without_starting_demo_clock():
-    with init_wizard_e2e_session() as session, patch(
-        "quantide.service.data_source_access.create_probe_client",
-        return_value=AccessClient(realtime=True),
-    ), patch("quantide.web.pages.init_wizard.start_wizard_sync") as download:
+    with (
+        init_wizard_e2e_session() as session,
+        patch(
+            "quantide.service.data_source_access.create_probe_client",
+            return_value=AccessClient(realtime=True),
+        ),
+        patch("quantide.web.pages.init_wizard.start_wizard_sync") as download,
+    ):
         _advance_to_runtime_step(session.client, session.market_home)
         response = _configure(session)
         assert _step(response) == "6"
         assert response.text.count("用于仿真与实盘交易的实时行情") == 1
-        assert "您的 Tushare 账号已有实时行情权限，无须额外配置。请点击下一步继续。" in response.text
+        assert (
+            "您的 Tushare 账号已有实时行情权限，无须额外配置。请点击下一步继续。" in response.text
+        )
         assert 'name="realtime_choice"' not in response.text
         response = _next_step(session.client, 7, 6)
         assert _step(response) == "7"
@@ -79,13 +96,18 @@ def test_supported_realtime_account_sees_preselected_tushare_without_starting_de
         download.assert_not_called()
 
 
-@pytest.mark.parametrize("endpoint,label", [("stock_st", "历史 ST 标记"),
-                                           ("stk_limit", "历史涨跌停价格")])
+@pytest.mark.parametrize(
+    "endpoint,label", [("stock_st", "历史 ST 标记"), ("stk_limit", "历史涨跌停价格")]
+)
 def test_critical_permissions_block_bulk_download_and_explain_account_upgrade(endpoint, label):
-    with init_wizard_e2e_session() as session, patch(
-        "quantide.service.data_source_access.create_probe_client",
-        return_value=AccessClient(failures={endpoint: PermissionError("权限不足 secret")}),
-    ), patch("quantide.web.pages.init_wizard.start_wizard_sync") as download:
+    with (
+        init_wizard_e2e_session() as session,
+        patch(
+            "quantide.service.data_source_access.create_probe_client",
+            return_value=AccessClient(failures={endpoint: PermissionError("权限不足 secret")}),
+        ),
+        patch("quantide.web.pages.init_wizard.start_wizard_sync") as download,
+    ):
         _advance_to_runtime_step(session.client, session.market_home)
         response = _configure(session)
         assert _step(response) == "5"
@@ -107,7 +129,9 @@ def test_demo_requires_opt_in_and_completion_requires_successful_history_import(
         assert "实时分钟接口权限" not in response.text
         assert "实时快照与实时分钟是可选项" not in response.text
         assert "此检查验证所选首次下载窗口" not in response.text
-        assert "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in response.text
+        assert (
+            "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in response.text
+        )
         assert trial_status().enabled
         assert realtime_source() == "tencent"
         response = session.client.post("/init-wizard/complete")
@@ -116,19 +140,24 @@ def test_demo_requires_opt_in_and_completion_requires_successful_history_import(
 
 
 def test_back_from_auto_selected_realtime_walks_back_one_page_at_a_time():
-    with init_wizard_e2e_session() as session, patch(
-        "quantide.service.data_source_access.create_probe_client",
-        return_value=AccessClient(realtime=True),
+    with (
+        init_wizard_e2e_session() as session,
+        patch(
+            "quantide.service.data_source_access.create_probe_client",
+            return_value=AccessClient(realtime=True),
+        ),
     ):
         _advance_to_runtime_step(session.client, session.market_home)
         assert _step(_configure(session)) == "6"
         assert _step(_next_step(session.client, 7, 6)) == "7"
-        response = session.client.post("/init-wizard/step/6",
-                                       data={"nav": "prev", "_current_step": "7"})
+        response = session.client.post(
+            "/init-wizard/step/6", data={"nav": "prev", "_current_step": "7"}
+        )
         assert _step(response) == "6"
         assert "您的 Tushare 账号已有实时行情权限" in response.text
-        response = session.client.post("/init-wizard/step/5",
-                                       data={"nav": "prev", "_current_step": "6"})
+        response = session.client.post(
+            "/init-wizard/step/5", data={"nav": "prev", "_current_step": "6"}
+        )
         assert _step(response) == "5"
         assert "Tushare 访问密钥" in response.text
 
@@ -166,9 +195,15 @@ def test_damaged_realtime_choice_does_not_make_next_silently_do_nothing():
         path.write_text("{oops", encoding="utf-8")
 
         # Re-rendering the step (上一步 then 下一步) must also survive.
-        response = _next_step(session.client, 6, 5, epoch="2024-01-01",
-                              data_source="tushare", tushare_token="not-a-real-token",
-                              history_years="1")
+        response = _next_step(
+            session.client,
+            6,
+            5,
+            epoch="2024-01-01",
+            data_source="tushare",
+            tushare_token="not-a-real-token",
+            history_years="1",
+        )
         assert response.status_code == 200
         assert _step(response) == "6"
         assert "启用内置演示行情" in response.text

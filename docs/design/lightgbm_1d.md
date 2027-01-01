@@ -1,6 +1,6 @@
 # LightGBM1DStrategy 决策合同
 
-`LightGBM1DStrategy`（`STRATEGY_ID = "LightGBM1DStrategy"`、`BAR_INTERVAL = "1d"`、`WARMUP_SESSIONS = 80`、`ATTRIBUTION = "shap"`、`SUPPORTS_FEATURE_SELECTION = True`，依赖数据集 `REQUIRED_DATASETS = ("bars:1d", "security_list")`（ST、涨跌停与复权字段随日线存储，旧辅助数据集为兼容可选））是日线截面选股策略。每个决策日的目标组合就是当日的 `top_k` 选择：
+`LightGBM1DStrategy`（`STRATEGY_ID = "LightGBM1DStrategy"`、`BAR_INTERVAL = "1d"`、`WARMUP_SESSIONS = 80`、`ATTRIBUTION = "shap"`、`SUPPORTS_FEATURE_SELECTION = True`，依赖数据集 `REQUIRED_DATASETS = ("bars:1d", "security_list")`（ST、涨跌停与复权字段随日线存储，旧辅助数据集为兼容可选））是日线截面选股策略。默认训练窗口为 120 个交易日。风洞取 80 个交易日和训练窗口加 35 个交易日中的较大值，默认预热 155 个交易日。每个决策日的目标组合就是当日的 `top_k` 选择：
 
 1. 仍在 `top_k` 中的持仓保留；
 2. 不在 `top_k` 中的可用持仓全部卖出并实现收益；

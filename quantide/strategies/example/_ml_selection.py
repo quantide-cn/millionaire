@@ -4,6 +4,7 @@ import datetime
 from dataclasses import dataclass
 from typing import Any
 
+from quantide.strategies.example._ml_observability import DEFAULT_TRAIN_WINDOW
 from quantide.strategies.example._ml_support import (
     _coerce_date,
     _future_return_horizon,
@@ -40,7 +41,7 @@ class SelectionOptions:
         return cls(
             top_k=top_k,
             universe_size=max(top_k, int(cfg.get("universe_size", 2000))),
-            train_window=max(10, int(cfg.get("train_window", 45))),
+            train_window=max(10, int(cfg.get("train_window", DEFAULT_TRAIN_WINDOW))),
             horizon=_future_return_horizon(overrides or cfg),
             use_lightgbm=bool(cfg.get("use_lightgbm", True)),
             label_kind=str(cfg.get("label_kind", "raw_return")).strip(),

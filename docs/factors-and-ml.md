@@ -17,7 +17,7 @@
 | `universe_size` | `2000` | 股票池大小上限，不是训练样本总数；`index_pit` 不按它截断 |
 | `universe_seed` | `42` | `random_sample` 的稳定抽样种子；同一配置在回测、仿真与实盘得到同一股票池 |
 | `index_pool_codes` | 沪深300/中证500/中证1000 | `index_pit` 使用的指数；合并所选指数目标日可见最近成分快照并去重，再与当日可交易证券取交集 |
-| `train_window` | `45` | 训练历史窗口；需另外留出因子预热与标签成熟时间 |
+| `train_window` | `120` | 按交易日计算，另需留出因子预热与标签成熟时间。默认风洞需要回测起点前的 155 个交易日。 |
 | `future_return_horizon` | `3` | 训练标签的未来交易日跨度；不是固定持有期 |
 | `retrain_days` | `5` | 按交易日计算的重训间隔 |
 | `label_kind` | `raw_return` | 训练标签口径：`raw_return`（原始前瞻收益）、`excess_mean`（截面去均值）、`cs_rank`（截面序位） |

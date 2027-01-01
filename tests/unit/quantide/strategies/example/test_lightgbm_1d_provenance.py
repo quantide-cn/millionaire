@@ -9,7 +9,9 @@ import polars as pl
 import pytest
 
 from quantide.service.model_store import model_store
+from quantide.service.strategy_gate import declared_warmup_sessions
 from quantide.strategies.example import _ml_observability, _ml_support
+from quantide.strategies.example._ml_selection import SelectionOptions
 from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 from tests.unit.quantide.factors.panel_builder import _make_synthetic_panel
 
@@ -31,6 +33,35 @@ class _Broker:
     portfolio_id = "provenance-test"
     positions = {}
     _bt_start = dt.date(2024, 1, 2)
+
+
+@pytest.mark.parametrize("config,window", [({}, 120), ({"train_window": 45}, 45)])
+def test_daily_training_window_reaches_fitted_rows(tmp_path, monkeypatch, config, window):
+    panel = _make_synthetic_panel(n_days=160, n_assets=4).with_columns(
+        (pl.col("close") / 10).alias("example_z")
+    )
+    dates = sorted(panel["date"].unique().to_list())
+
+    class Calendar:
+        day_frames = object()
+
+        def get_trade_dates(self, start, end):
+            return [day for day in dates if start <= day <= end]
+
+    monkeypatch.setattr(_ml_support, "calendar", Calendar())
+    monkeypatch.setattr(model_store, "root", tmp_path)
+    strategy = LightGBM1DStrategy(_Broker(), config)
+    assert (
+        strategy.train_window
+        == SelectionOptions.from_config(config, None, None).train_window
+        == window
+    )
+    assert declared_warmup_sessions(LightGBM1DStrategy, "1d", config) == window + 35
+    strategy._train_rank_model(panel, dates[-1], ["example"])
+    fitted = strategy.provenance()
+    assert fitted["train_start"] == dates[-4 - window].isoformat()
+    assert fitted["matured_train_end"] == dates[-5].isoformat()
+    assert fitted["fitted_rows"] == window * 4
 
 
 @pytest.mark.asyncio

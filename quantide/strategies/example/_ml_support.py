@@ -48,6 +48,7 @@ from quantide.strategies.example._ml_labels import (
 )
 from quantide.strategies.example._ml_listing import _apply_listing_eligibility
 from quantide.strategies.example._ml_observability import (
+    DEFAULT_TRAIN_WINDOW,
     clear_last_provenance,
     take_last_provenance,
 )
@@ -551,9 +552,7 @@ def _bars_fingerprint() -> tuple[object, ...]:
 #: 因子面板缓存（键：选池规格 + 因子集 + 信号日 + 持仓 + 数据指纹）。
 #: 值为 ``_ml_panel.PanelCacheEntry``：面板本身 + 它构建时对应选股池窗口，
 #: 这样恢复面板时不会把某个窗口的选股池错配给另一个信号日。
-#: 只保留最近 4 个面板：单个面板约 2000 只 × 80 天 × 45 列 ≈ 55MB，
-#: 上限 4 份把常驻内存压在 ~220MB。命中场景：同一进程内重复回测、
-#: 以及归因回放反复请求同一面板。
+#: 最多缓存 4 个面板供重复回测和归因回放使用。每份大小随训练窗口和因子数变化。
 _PANEL_CACHE: dict[tuple[Any, ...], Any] = {}
 _PANEL_CACHE_MAX = 4
 
@@ -663,7 +662,7 @@ def _fit_ridge(x_train: np.ndarray, y_train: np.ndarray) -> np.ndarray:
 
 def _fit_ml_model(
     hist_df: pl.DataFrame,
-    train_window: int = 45,
+    train_window: int = DEFAULT_TRAIN_WINDOW,
     horizon: int = 3,
     use_lightgbm: bool = True,
     feature_cols: list[str] | None = None,

@@ -10,6 +10,8 @@ from quantide.config.realtime_source import realtime_source, workshop_choice
 from quantide.providers.quote_plan import NAMES
 from quantide.providers.workshop import QuoteError
 
+TRIAL_PERIODS = ("90天", "90日后", "三个月", "3个月", "30天", "30日后")
+
 
 def replacement_request(message: str) -> bool:
     """Route clear replacement requests even from the default workshop composer."""
@@ -18,7 +20,7 @@ def replacement_request(message: str) -> bool:
         return False
     subjects = ("实时数据", "实时报价", "实时行情", "盘中行情", "仿真报价", "行情源")
     live = any(w in text for w in subjects)
-    trial = any(w in text for w in ("30天", "30日后", "试用", "演示", "过期", "到期"))
+    trial = any(w in text for w in (*TRIAL_PERIODS, "试用", "演示", "过期", "到期"))
     change = (trial and "继续" in text) or any(
         w in text for w in ("替代", "代替", "接替", "替换", "换个", "换一", "接续", "换家")
     )
@@ -58,7 +60,9 @@ def request_limits(messages: list[dict[str, Any]]) -> list[str]:
     current = _current_source()
     limits = {"tencent", current} - {"", "json", "wire"} if replacement_request(text) else set()
     if any(w in text for w in ("换一家", "换家供应商", "不同供应商", "换供应商", "不同上游")):
-        if current in {"tencent", "qt_text"} or any(w in text for w in ("演示", "30天", "腾讯")):
+        if current in {"tencent", "qt_text"} or any(
+            w in text for w in ("演示", "腾讯", *TRIAL_PERIODS)
+        ):
             limits.update(("tencent", "qt_text"))
     for negative in ("不用", "不要", "不要用", "排除", "不使用", "不能用"):
         if negative + "腾讯" in text:

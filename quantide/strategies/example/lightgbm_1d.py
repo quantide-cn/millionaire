@@ -32,6 +32,7 @@ from quantide.service.model_store import ModelArtifact, model_key, model_store
 from quantide.strategies.example import _ml_panel, _ml_support
 from quantide.strategies.example._ml_explanation import MLExplanation
 from quantide.strategies.example._ml_observability import (
+    DEFAULT_TRAIN_WINDOW,
     clear_last_provenance,
     extract_saved_provenance,
     resolve_decision_full_ranking,
@@ -136,9 +137,8 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
     ATTRIBUTION = "shap"
     #: 声明回测向导应展示“选择因子”步骤。
     SUPPORTS_FEATURE_SELECTION = True
-    #: History sessions the local replay must sign before the window (R-09):
-    #: the default ``train_window`` (45) plus the ~35-session factor warm-up.
-    #: The replay refuses a shorter store instead of silently truncating it.
+    #: Minimum for shorter custom windows. The gate also requires train_window + 35
+    #: trading sessions, i.e. 155 with the default window.
     WARMUP_SESSIONS = 80
     PARAMS: dict[str, Any] = {
         "top_k": 5,
@@ -147,7 +147,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         "universe_seed": 42,
         "market_cap_trim_pct": 0.05,
         "universe_rebalance_days": 20,
-        "train_window": 45,
+        "train_window": DEFAULT_TRAIN_WINDOW,
         "future_return_horizon": 3,
         "label_kind": "raw_return",
         "retrain_days": 5,
@@ -201,7 +201,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             max(0.0, float(self.config.get("market_cap_trim_pct", 0.05))),
         )
         self.universe_rebalance_days = max(1, int(self.config.get("universe_rebalance_days", 20)))
-        self.train_window = max(10, int(self.config.get("train_window", 45)))
+        self.train_window = max(10, int(self.config.get("train_window", DEFAULT_TRAIN_WINDOW)))
         self.future_return_horizon = _future_return_horizon(config or self.config)
         self.label_kind = str(self.config.get("label_kind", "raw_return")).strip()
         if self.label_kind not in LABEL_KINDS:
